@@ -952,7 +952,7 @@ pipe_release(struct inode *inode, struct file *file)
 	struct pipe_inode_info *pipe = file->private_data;
 	bool wake;
 
-	mutex_lock(&pipe->mutex);
+	/* No pipe lock: whoever sleeps on the counts rechecks them once queued. */
 	spin_lock(&inode->i_lock);
 	if (file->f_mode & FMODE_READ)
 		pipe->readers--;
@@ -968,7 +968,6 @@ pipe_release(struct inode *inode, struct file *file)
 		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
 		kill_fasync(&pipe->fasync_writers, SIGIO, POLL_OUT);
 	}
-	mutex_unlock(&pipe->mutex);
 
 	put_pipe_info(inode, pipe);
 	return 0;
