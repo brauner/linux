@@ -85,8 +85,8 @@ struct anon_pipe_prealloc {
  *	@ring_size: total number of buffers (should be a power of 2)
  *	@nr_accounted: The amount this pipe accounts for in user->pipe_bufs
  *	@prealloc: per-pipe page preallocation pool
- *	@readers: number of current readers of this pipe
- *	@writers: number of current writers of this pipe
+ *	@readers: number of current readers of this pipe (protected by ->i_lock)
+ *	@writers: number of current writers of this pipe (protected by ->i_lock)
  *	@files: number of struct file referring this pipe (protected by ->i_lock)
  *	@r_counter: reader counter
  *	@w_counter: writer counter

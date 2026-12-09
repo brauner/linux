@@ -595,10 +595,13 @@ static bool dump_interrupted(void)
 static void wait_for_dump_helpers(struct file *file)
 {
 	struct pipe_inode_info *pipe = file->private_data;
+	struct inode *inode = file_inode(file);
 
 	pipe_lock(pipe);
+	spin_lock(&inode->i_lock);
 	pipe->readers++;
 	pipe->writers--;
+	spin_unlock(&inode->i_lock);
 	wake_up_interruptible_sync(&pipe->rd_wait);
 	kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
 	pipe_unlock(pipe);
@@ -607,11 +610,13 @@ static void wait_for_dump_helpers(struct file *file)
 	 * We actually want wait_event_freezable() but then we need
 	 * to clear TIF_SIGPENDING and improve dump_interrupted().
 	 */
-	wait_event_interruptible(pipe->rd_wait, pipe->readers == 1);
+	wait_event_interruptible(pipe->rd_wait, READ_ONCE(pipe->readers) == 1);
 
 	pipe_lock(pipe);
+	spin_lock(&inode->i_lock);
 	pipe->readers--;
 	pipe->writers++;
+	spin_unlock(&inode->i_lock);
 	pipe_unlock(pipe);
 }
 

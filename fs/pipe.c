@@ -399,7 +399,7 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 				continue;
 		}
 
-		if (!pipe->writers)
+		if (!READ_ONCE(pipe->writers))
 			break;
 		if (ret)
 			break;
@@ -495,7 +495,7 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	 * back from waiting for room. A reader that goes away while we copy
 	 * doesn't cut short a write that there is room for.
 	 */
-	if (!pipe->readers) {
+	if (!READ_ONCE(pipe->readers)) {
 		if ((iocb->ki_flags & IOCB_NOSIGNAL) == 0)
 			send_sig(SIGPIPE, current, 0);
 		ret = -EPIPE;
@@ -604,7 +604,7 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		mutex_lock(&pipe->mutex);
 		was_empty = pipe_is_empty(pipe);
 		wake_next_writer = true;
-		if (!pipe->readers) {
+		if (!READ_ONCE(pipe->readers)) {
 			if ((iocb->ki_flags & IOCB_NOSIGNAL) == 0)
 				send_sig(SIGPIPE, current, 0);
 			if (!ret)
@@ -732,7 +732,7 @@ pipe_poll(struct file *filp, poll_table *wait)
 	if (filp->f_mode & FMODE_READ) {
 		if (!pipe_empty(idx.head, idx.tail))
 			mask |= EPOLLIN | EPOLLRDNORM;
-		if (!pipe->writers && filp->f_pipe != pipe->w_counter)
+		if (!READ_ONCE(pipe->writers) && filp->f_pipe != pipe->w_counter)
 			mask |= EPOLLHUP;
 	}
 
@@ -743,7 +743,7 @@ pipe_poll(struct file *filp, poll_table *wait)
 		 * Most Unices do not set EPOLLERR for FIFOs but on Linux they
 		 * behave exactly like pipes for poll().
 		 */
-		if (!pipe->readers)
+		if (!READ_ONCE(pipe->readers))
 			mask |= EPOLLERR;
 	}
 
@@ -765,19 +765,52 @@ static void put_pipe_info(struct inode *inode, struct pipe_inode_info *pipe)
 		free_pipe_info(pipe);
 }
 
+/* The reader and writer counts change under ->i_lock. */
+static bool pipe_add_users(struct inode *inode, struct pipe_inode_info *pipe,
+			   fmode_t mode)
+{
+	bool first = false;
+
+	spin_lock(&inode->i_lock);
+	if (mode & FMODE_READ)
+		first |= !pipe->readers++;
+	if (mode & FMODE_WRITE)
+		first |= !pipe->writers++;
+	spin_unlock(&inode->i_lock);
+	return first;
+}
+
+static bool pipe_del_users(struct inode *inode, struct pipe_inode_info *pipe,
+			   fmode_t mode)
+{
+	bool last = false;
+
+	spin_lock(&inode->i_lock);
+	if (mode & FMODE_READ)
+		last |= !--pipe->readers;
+	if (mode & FMODE_WRITE)
+		last |= !--pipe->writers;
+	spin_unlock(&inode->i_lock);
+	return last;
+}
+
 static int
 pipe_release(struct inode *inode, struct file *file)
 {
 	struct pipe_inode_info *pipe = file->private_data;
+	bool wake;
 
 	mutex_lock(&pipe->mutex);
+	spin_lock(&inode->i_lock);
 	if (file->f_mode & FMODE_READ)
 		pipe->readers--;
 	if (file->f_mode & FMODE_WRITE)
 		pipe->writers--;
-
 	/* Was that the last reader or writer, but not the other side? */
-	if (!pipe->readers != !pipe->writers) {
+	wake = !pipe->readers != !pipe->writers;
+	spin_unlock(&inode->i_lock);
+
+	if (wake) {
 		wake_up_interruptible_all(&pipe->rd_wait);
 		wake_up_interruptible_all(&pipe->wr_wait);
 		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
@@ -1230,10 +1263,10 @@ static int fifo_open(struct inode *inode, struct file *filp)
 	 *  opened, even when there is no process writing the FIFO.
 	 */
 		pipe->r_counter++;
-		if (pipe->readers++ == 0)
+		if (pipe_add_users(inode, pipe, FMODE_READ))
 			wake_up_partner(pipe);
 
-		if (!is_pipe && !pipe->writers) {
+		if (!is_pipe && !READ_ONCE(pipe->writers)) {
 			if ((filp->f_flags & O_NONBLOCK)) {
 				/* suppress EPOLLHUP until we have
 				 * seen a writer */
@@ -1252,14 +1285,15 @@ static int fifo_open(struct inode *inode, struct file *filp)
 	 *  errno=ENXIO when there is no process reading the FIFO.
 	 */
 		ret = -ENXIO;
-		if (!is_pipe && (filp->f_flags & O_NONBLOCK) && !pipe->readers)
+		if (!is_pipe && (filp->f_flags & O_NONBLOCK) &&
+		    !READ_ONCE(pipe->readers))
 			goto err;
 
 		pipe->w_counter++;
-		if (!pipe->writers++)
+		if (pipe_add_users(inode, pipe, FMODE_WRITE))
 			wake_up_partner(pipe);
 
-		if (!is_pipe && !pipe->readers) {
+		if (!is_pipe && !READ_ONCE(pipe->readers)) {
 			if (wait_for_partner(pipe, &pipe->r_counter))
 				goto err_wr;
 		}
@@ -1273,11 +1307,9 @@ static int fifo_open(struct inode *inode, struct file *filp)
 	 *  the process can at least talk to itself.
 	 */
 
-		pipe->readers++;
-		pipe->writers++;
 		pipe->r_counter++;
 		pipe->w_counter++;
-		if (pipe->readers == 1 || pipe->writers == 1)
+		if (pipe_add_users(inode, pipe, FMODE_READ | FMODE_WRITE))
 			wake_up_partner(pipe);
 		break;
 
@@ -1291,13 +1323,13 @@ static int fifo_open(struct inode *inode, struct file *filp)
 	return 0;
 
 err_rd:
-	if (!--pipe->readers)
+	if (pipe_del_users(inode, pipe, FMODE_READ))
 		wake_up_interruptible(&pipe->wr_wait);
 	ret = -ERESTARTSYS;
 	goto err;
 
 err_wr:
-	if (!--pipe->writers)
+	if (pipe_del_users(inode, pipe, FMODE_WRITE))
 		wake_up_interruptible_all(&pipe->rd_wait);
 	ret = -ERESTARTSYS;
 	goto err;

@@ -137,7 +137,7 @@ ssize_t splice_to_pipe(struct pipe_inode_info *pipe,
 	if (!spd_pages)
 		return 0;
 
-	if (unlikely(!pipe->readers)) {
+	if (unlikely(!READ_ONCE(pipe->readers))) {
 		send_sig(SIGPIPE, current, 0);
 		ret = -EPIPE;
 		goto out;
@@ -179,7 +179,7 @@ ssize_t add_to_pipe(struct pipe_inode_info *pipe, struct pipe_buffer *buf)
 	unsigned int tail = pipe->tail;
 	int ret;
 
-	if (unlikely(!pipe->readers)) {
+	if (unlikely(!READ_ONCE(pipe->readers))) {
 		send_sig(SIGPIPE, current, 0);
 		ret = -EPIPE;
 	} else if (pipe_full(head, tail, pipe->max_usage)) {
@@ -447,7 +447,7 @@ static int splice_from_pipe_next(struct pipe_inode_info *pipe, struct splice_des
 
 repeat:
 	while (pipe_is_empty(pipe)) {
-		if (!pipe->writers)
+		if (!READ_ONCE(pipe->writers))
 			return 0;
 
 		if (sd->num_spliced)
@@ -745,7 +745,7 @@ ssize_t splice_to_socket(struct pipe_inode_info *pipe, struct file *out,
 
 		while (pipe_is_empty(pipe)) {
 			ret = 0;
-			if (!pipe->writers)
+			if (!READ_ONCE(pipe->writers))
 				goto out;
 
 			if (spliced)
@@ -1214,7 +1214,7 @@ EXPORT_SYMBOL(splice_file_range);
 static int wait_for_space(struct pipe_inode_info *pipe, unsigned flags)
 {
 	for (;;) {
-		if (unlikely(!pipe->readers)) {
+		if (unlikely(!READ_ONCE(pipe->readers))) {
 			send_sig(SIGPIPE, current, 0);
 			return -EPIPE;
 		}
@@ -1607,7 +1607,7 @@ static int ipipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
 			ret = -ERESTARTSYS;
 			break;
 		}
-		if (!pipe->writers)
+		if (!READ_ONCE(pipe->writers))
 			break;
 		if (flags & SPLICE_F_NONBLOCK) {
 			ret = -EAGAIN;
@@ -1639,7 +1639,7 @@ static int opipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
 	pipe_lock(pipe);
 
 	while (pipe_is_full(pipe)) {
-		if (!pipe->readers) {
+		if (!READ_ONCE(pipe->readers)) {
 			send_sig(SIGPIPE, current, 0);
 			ret = -EPIPE;
 			break;
@@ -1695,7 +1695,7 @@ retry:
 	do {
 		size_t o_len;
 
-		if (!opipe->readers) {
+		if (!READ_ONCE(opipe->readers)) {
 			send_sig(SIGPIPE, current, 0);
 			if (!ret)
 				ret = -EPIPE;
@@ -1705,7 +1705,7 @@ retry:
 		i_head = ipipe->head;
 		o_tail = opipe->tail;
 
-		if (pipe_empty(i_head, i_tail) && !ipipe->writers)
+		if (pipe_empty(i_head, i_tail) && !READ_ONCE(ipipe->writers))
 			break;
 
 		/*
@@ -1821,7 +1821,7 @@ retry:
 	o_head = opipe->head;
 
 	do {
-		if (!opipe->readers) {
+		if (!READ_ONCE(opipe->readers)) {
 			send_sig(SIGPIPE, current, 0);
 			if (!ret)
 				ret = -EPIPE;
@@ -1831,7 +1831,7 @@ retry:
 		i_head = ipipe->head;
 		o_tail = opipe->tail;
 
-		if (pipe_empty(i_head, i_tail) && !ipipe->writers)
+		if (pipe_empty(i_head, i_tail) && !READ_ONCE(ipipe->writers))
 			break;
 
 		/*
