@@ -953,8 +953,9 @@ static ssize_t port_fops_splice_write(struct pipe_inode_info *pipe,
 	if (ret < 0)
 		return ret;
 
-	pipe_lock(pipe);
-	ret = 0;
+	ret = pipe_lock_killable(pipe);
+	if (ret)
+		return ret;
 	if (pipe_is_empty(pipe))
 		goto error_out;
 
