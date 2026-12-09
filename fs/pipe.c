@@ -676,6 +676,34 @@ static void pipe_read_unlock(struct pipe_read_state *rd)
 	}
 }
 
+struct pipe_write_state {
+	struct pipe_inode_info *pipe;
+	struct file *filp;
+	struct iov_iter *from;
+	ssize_t ret;		/* what it has written, or an error */
+	bool was_empty;		/* the pipe was empty when it took the lock */
+	bool added;		/* a fault round added under this lock hold */
+	bool wake_next_writer;	/* it was woken up exclusively */
+};
+
+/* Let go of the pipe lock during a write, with the wakeups that it owes. */
+static void pipe_write_unlock(struct pipe_write_state *wr)
+{
+	struct pipe_inode_info *pipe = wr->pipe;
+	bool pass_on = wr->wake_next_writer && !pipe_is_full(pipe);
+
+	pipe_unlock(pipe);
+	if (wr->added) {
+		if (wr->was_empty)
+			wake_up_interruptible_sync_poll(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
+		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
+	}
+	if (pass_on) {
+		wr->wake_next_writer = false;
+		wake_up_interruptible_sync_poll(&pipe->wr_wait, EPOLLOUT | EPOLLWRNORM);
+	}
+}
+
 /*
  * The read is about to let go of the pipe lock. From the first time on it
  * takes no more than what the pipe holds then, as with the lock held: it ends
@@ -1052,17 +1080,179 @@ static inline void anon_pipe_buf_init(struct pipe_buffer *buf, struct file *filp
 	buf->len = len;
 }
 
+/*
+ * Take back what this lock hold added and nobody has seen yet: the buffers
+ * from pipe->head to @head and @merged bytes before them. Rewinds @from.
+ */
+static size_t anon_pipe_write_undo(struct pipe_inode_info *pipe,
+				   unsigned int head, size_t merged,
+				   struct iov_iter *from)
+{
+	size_t bytes = merged;
+
+	if (merged)
+		pipe_buf(pipe, pipe->head - 1)->len -= merged;
+	for (; head != pipe->head; head--) {
+		struct pipe_buffer *buf = pipe_buf(pipe, head - 1);
+
+		bytes += buf->len;
+		pipe_buf_release(pipe, buf);
+	}
+	iov_iter_revert(from, bytes);
+	return bytes;
+}
+
+/*
+ * Add the @merge bytes in @page to the last buffer, or in a buffer of their
+ * own if that leaves room for the @nr pages that follow. False if not.
+ */
+static bool anon_pipe_write_merge(struct pipe_inode_info *pipe,
+				  struct file *filp, struct page *page,
+				  size_t merge, unsigned int nr)
+{
+	unsigned int head = pipe->head;
+	struct pipe_buffer *buf = NULL;
+
+	if (!pipe_empty(head, pipe->tail))
+		buf = pipe_buf(pipe, head - 1);
+	if (buf && (buf->flags & PIPE_BUF_FLAG_CAN_MERGE) &&
+	    buf->offset + buf->len + merge <= PAGE_SIZE &&
+	    !pipe_buf_confirm(pipe, buf)) {
+		memcpy_page(buf->page, buf->offset + buf->len, page, 0, merge);
+		buf->len += merge;
+		anon_pipe_put_page(pipe, page);
+		return true;
+	}
+	if (pipe_free_slots(pipe) <= nr)
+		return false;
+	anon_pipe_buf_init(pipe_buf(pipe, head), filp, page, merge);
+	pipe->head = head + 1;
+	return true;
+}
+
+/*
+ * Reserve room, copy into new pages without the pipe lock and add them in one
+ * go, the first @merge bytes to the last buffer if it still takes them. What
+ * this lock hold added must be taken back first, but for what an earlier call
+ * put in (@wr->added).
+ */
+static noinline int anon_pipe_write_fault(struct pipe_write_state *wr,
+					  size_t merge)
+{
+	struct pipe_inode_info *pipe = wr->pipe;
+	struct iov_iter *from = wr->from;
+	struct page *stack[PIPE_DEF_BUFFERS], **pages = stack;
+	struct page *mpage = NULL, *page;
+	unsigned int nr, reserved, npages, got = 0, n = 0, i;
+	size_t copied, last = PAGE_SIZE;
+	int error = 0;
+
+	/*
+	 * A write that fits goes in whole, so no slot is left for those who
+	 * sleep for room. The merge bytes only get a slot if one is left over.
+	 */
+	npages = DIV_ROUND_UP(iov_iter_count(from) - merge, PAGE_SIZE);
+	nr = min(npages + !!merge, pipe_free_slots(pipe));
+	if (nr > ARRAY_SIZE(stack)) {
+		pages = kvmalloc_objs(*pages, nr, GFP_KERNEL_ACCOUNT | __GFP_NOWARN);
+		if (!pages) {
+			pages = stack;
+			nr = ARRAY_SIZE(stack);
+		}
+	}
+	reserved = __pipe_reserve(pipe, nr);
+	npages = min(npages, reserved);
+	while (got < npages && (page = anon_pipe_prealloc_pop(&pipe->prealloc)))
+		pages[got++] = page;
+	pipe_write_unlock(wr);
+	/* Readers can keep the pipe from filling up and the write going. */
+	cond_resched();
+
+	if (merge) {
+		mpage = alloc_page(GFP_HIGHUSER | __GFP_ACCOUNT);
+		if (!mpage) {
+			error = -ENOMEM;
+		} else {
+			copied = copy_page_from_iter(mpage, 0, merge, from);
+			if (copied != merge) {
+				iov_iter_revert(from, copied);
+				put_page(mpage);
+				mpage = NULL;
+				error = -EFAULT;
+			}
+		}
+	}
+	while (!error && n < npages) {
+		if (n == got) {
+			page = alloc_page(GFP_HIGHUSER | __GFP_ACCOUNT);
+			if (!page) {
+				error = -ENOMEM;
+				break;
+			}
+			pages[got++] = page;
+		}
+		copied = copy_page_from_iter(pages[n], 0, PAGE_SIZE, from);
+		if (copied < PAGE_SIZE && iov_iter_count(from)) {
+			/* A page that can't be had in full isn't written. */
+			iov_iter_revert(from, copied);
+			error = -EFAULT;
+			break;
+		}
+		last = copied;
+		n++;
+	}
+
+	/* The reservation has to go back whatever happened. */
+	pipe_lock(pipe);
+	pipe_unreserve(pipe, reserved);
+	wr->was_empty = pipe_is_empty(pipe);
+	wr->added = false;
+	if (mpage && !anon_pipe_write_merge(pipe, wr->filp, mpage, merge, n)) {
+		/* No room for the merge bytes after all: none of it goes in. */
+		iov_iter_revert(from, merge + (n ? (n - 1) * PAGE_SIZE + last : 0));
+		put_page(mpage);
+		mpage = NULL;
+		n = 0;
+		error = 0;
+	} else if (mpage) {
+		wr->ret += merge;
+		wr->added = true;
+	}
+	for (i = 0; i < n; i++) {
+		size_t len = i + 1 < n ? PAGE_SIZE : last;
+
+		anon_pipe_buf_init(pipe_buf(pipe, pipe->head + i), wr->filp,
+				   pages[i], len);
+		wr->ret += len;
+		wr->added = true;
+	}
+	pipe->head += n;
+	if (reserved)
+		pipe_end_reserve(pipe);
+
+	while (n < got)
+		anon_pipe_put_page(pipe, pages[n++]);
+	if (pages != stack)
+		kvfree(pages);
+	if (error && !wr->ret)
+		wr->ret = error;
+	return error;
+}
+
 static ssize_t
 anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct file *filp = iocb->ki_filp;
 	struct pipe_inode_info *pipe = filp->private_data;
+	struct pipe_write_state wr = {
+		.pipe	= pipe,
+		.filp	= filp,
+		.from	= from,
+	};
 	unsigned int head;
-	ssize_t ret = 0;
 	size_t total_len = iov_iter_count(from);
+	size_t merged = 0;
 	ssize_t chars;
-	bool was_empty = false;
-	bool wake_next_writer = false;
 
 	/*
 	 * Reject writing to watch queue pipes before the point where we lock
@@ -1095,7 +1285,7 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	if (!pipe->readers) {
 		if ((iocb->ki_flags & IOCB_NOSIGNAL) == 0)
 			send_sig(SIGPIPE, current, 0);
-		ret = -EPIPE;
+		wr.ret = -EPIPE;
 		goto out;
 	}
 
@@ -1107,25 +1297,35 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	 * page-aligns the rest of the writes for large writes
 	 * spanning multiple pages.
 	 */
-	was_empty = pipe_empty(head, pipe->tail);
+	wr.was_empty = pipe_empty(head, pipe->tail);
 	chars = total_len & (PAGE_SIZE-1);
-	if (chars && !was_empty) {
+	if (chars && !wr.was_empty) {
 		struct pipe_buffer *buf = pipe_buf(pipe, head - 1);
 		int offset = buf->offset + buf->len;
 
 		if ((buf->flags & PIPE_BUF_FLAG_CAN_MERGE) &&
 		    offset + chars <= PAGE_SIZE) {
-			ret = pipe_buf_confirm(pipe, buf);
-			if (ret)
+			wr.ret = pipe_buf_confirm(pipe, buf);
+			if (wr.ret)
 				goto out;
 
-			ret = copy_page_from_iter(buf->page, offset, chars, from);
-			if (unlikely(ret < chars)) {
-				ret = -EFAULT;
-				goto out;
+			/* No page faults with the pipe locked. */
+			wr.ret = copy_folio_from_iter_atomic(page_folio(buf->page),
+							     offset, chars, from);
+			if (unlikely(wr.ret < chars)) {
+				int error;
+
+				/* Nothing is in the pipe yet. */
+				iov_iter_revert(from, wr.ret);
+				wr.ret = 0;
+				error = anon_pipe_write_fault(&wr, chars);
+				head = pipe->head;
+				if (error)
+					goto out;
+			} else {
+				buf->len += wr.ret;
+				merged = wr.ret;
 			}
-
-			buf->len += ret;
 			if (!iov_iter_count(from))
 				goto out;
 		}
@@ -1134,47 +1334,58 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	for (;;) {
 		if (!pipe_full(head, pipe->tail, pipe->max_usage)) {
 			struct page *page;
-			int copied;
+			size_t copied;
 
 			page = anon_pipe_get_page(pipe);
 			if (unlikely(!page)) {
-				if (!ret)
-					ret = -ENOMEM;
-				break;
+				if (!wr.ret)
+					wr.ret = -ENOMEM;
+				goto out;
 			}
 
-			copied = copy_page_from_iter(page, 0, PAGE_SIZE, from);
+			/* No page faults with the pipe locked. */
+			copied = copy_folio_from_iter_atomic(page_folio(page), 0,
+							     PAGE_SIZE, from);
 			if (unlikely(copied < PAGE_SIZE && iov_iter_count(from))) {
+				int error;
+
+				iov_iter_revert(from, copied);
 				anon_pipe_put_page(pipe, page);
-				if (!ret)
-					ret = -EFAULT;
-				break;
+				/* The merged bytes go first again. */
+				wr.ret -= anon_pipe_write_undo(pipe, head, merged, from);
+				error = anon_pipe_write_fault(&wr, merged);
+				head = pipe->head;
+				merged = 0;
+				if (error || !iov_iter_count(from))
+					goto out;
+				continue;
 			}
 
 			anon_pipe_buf_init(pipe_buf(pipe, head), filp, page, copied);
 			head++;
-			ret += copied;
+			wr.ret += copied;
 
 			if (!iov_iter_count(from))
-				break;
+				goto out;
 
 			continue;
 		}
 
 		/* What went in so far can be read while we wait. */
 		pipe->head = head;
+		merged = 0;
 
 		/* Wait for buffer space to become available. */
 		if ((filp->f_flags & O_NONBLOCK) ||
 		    (iocb->ki_flags & IOCB_NOWAIT)) {
 			pipe_set_nospace(pipe);
-			if (!ret)
-				ret = -EAGAIN;
+			if (!wr.ret)
+				wr.ret = -EAGAIN;
 			break;
 		}
 		if (signal_pending(current)) {
-			if (!ret)
-				ret = -ERESTARTSYS;
+			if (!wr.ret)
+				wr.ret = -ERESTARTSYS;
 			break;
 		}
 
@@ -1186,20 +1397,21 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		 */
 		pipe->room_waiters++;
 		__pipe_unlock(pipe);
-		if (was_empty)
+		if (wr.was_empty)
 			wake_up_interruptible_sync_poll(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
 		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
 		wait_event_interruptible_exclusive(pipe->wr_wait, pipe_writable(pipe));
 		mutex_lock(&pipe->mutex);
 		pipe->room_waiters--;
 		head = pipe->head;
-		was_empty = pipe_empty(head, pipe->tail);
-		wake_next_writer = true;
+		wr.was_empty = pipe_empty(head, pipe->tail);
+		wr.added = false;
+		wr.wake_next_writer = true;
 		if (!pipe->readers) {
 			if ((iocb->ki_flags & IOCB_NOSIGNAL) == 0)
 				send_sig(SIGPIPE, current, 0);
-			if (!ret)
-				ret = -EPIPE;
+			if (!wr.ret)
+				wr.ret = -EPIPE;
 			break;
 		}
 	}
@@ -1208,7 +1420,7 @@ out:
 	if (head != pipe->head)
 		pipe->head = head;
 	if (pipe_is_full(pipe))
-		wake_next_writer = false;
+		wr.wake_next_writer = false;
 	anon_pipe_trim_and_unlock(pipe);
 
 	/*
@@ -1222,12 +1434,12 @@ out:
 	 *
 	 * ->pseudo_edgetrigger enables per-write wakeups, see pipe_poll()
 	 */
-	if (was_empty || READ_ONCE(pipe->pseudo_edgetrigger))
+	if (wr.was_empty || READ_ONCE(pipe->pseudo_edgetrigger))
 		wake_up_interruptible_sync_poll(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
 	kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
-	if (wake_next_writer)
+	if (wr.wake_next_writer)
 		wake_up_interruptible_sync_poll(&pipe->wr_wait, EPOLLOUT | EPOLLWRNORM);
-	return ret;
+	return wr.ret;
 }
 
 static ssize_t
