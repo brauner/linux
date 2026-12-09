@@ -317,10 +317,24 @@ static unsigned int __pipe_reserve(struct pipe_inode_info *pipe, unsigned int nr
 	return nr;
 }
 
+/*
+ * How many free slots of @pipe, which is locked, may a fill take? All but one
+ * for each task that sleeps for room.
+ */
+static unsigned int pipe_room(const struct pipe_inode_info *pipe)
+{
+	unsigned int room = pipe_free_slots(pipe);
+	unsigned int sleepers = pipe->room_waiters;
+
+	if (unlikely(sleepers))
+		room -= min(sleepers, room / 2);
+	return room;
+}
+
 /* Reserve up to @nr free slots of @pipe, which is locked. */
 unsigned int pipe_reserve(struct pipe_inode_info *pipe, unsigned int nr)
 {
-	return __pipe_reserve(pipe, min(nr, pipe_free_slots(pipe)));
+	return __pipe_reserve(pipe, min(nr, pipe_room(pipe)));
 }
 
 /* Give back the @nr slots that pipe_reserve() returned. */
@@ -358,7 +372,7 @@ static bool pipe_check_space(struct pipe_inode_info *pipe, bool *async)
 	nospace = READ_ONCE(pipe->room_nospace);
 	if (nospace)
 		WRITE_ONCE(pipe->room_nospace, false);
-	return nospace;
+	return nospace || pipe->room_waiters;
 }
 
 /*
@@ -718,12 +732,14 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		 * after waiting we need to re-check whether the pipe
 		 * become empty while we dropped the lock.
 		 */
+		pipe->room_waiters++;
 		__pipe_unlock(pipe);
 		if (was_empty)
 			wake_up_interruptible_sync_poll(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
 		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
 		wait_event_interruptible_exclusive(pipe->wr_wait, pipe_writable(pipe));
 		mutex_lock(&pipe->mutex);
+		pipe->room_waiters--;
 		was_empty = pipe_is_empty(pipe);
 		wake_next_writer = true;
 		if (!pipe->readers) {
@@ -1286,9 +1302,11 @@ void pipe_wait_readable(struct pipe_inode_info *pipe)
 
 void pipe_wait_writable(struct pipe_inode_info *pipe)
 {
+	pipe->room_waiters++;
 	pipe_unlock(pipe);
 	wait_event_interruptible(pipe->wr_wait, pipe_writable(pipe));
 	pipe_lock(pipe);
+	pipe->room_waiters--;
 }
 
 /*

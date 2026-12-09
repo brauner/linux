@@ -1646,24 +1646,41 @@ static int ipipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
 }
 
 /*
- * Make sure there's writeable room. Wait for room if we can, otherwise
- * return an appropriate error.
+ * Make sure there's writeable room in @opipe. Wait for room if we can,
+ * otherwise return an appropriate error. Room found with the lock held counts
+ * as sleeping for it until both pipes are locked.
  */
-static int opipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
+static int opipe_prep(struct pipe_inode_info *ipipe,
+		      struct pipe_inode_info *opipe, unsigned int flags)
 {
+	bool counted = false;
 	int ret;
 
 	/*
 	 * Check pipe occupancy without the inode lock first. This function
 	 * is speculative anyways, so missing one is ok.
 	 */
-	if (!pipe_is_full_lockless(pipe))
-		return 0;
+	if (pipe_is_full_lockless(opipe)) {
+		pipe_lock(opipe);
+		ret = wait_for_space(opipe, flags);
+		if (!ret) {
+			opipe->room_waiters++;
+			counted = true;
+		}
+		pipe_unlock(opipe);
+		if (ret)
+			return ret;
+	}
 
-	pipe_lock(pipe);
-	ret = wait_for_space(pipe, flags);
-	pipe_unlock(pipe);
-	return ret;
+	/*
+	 * Potential ABBA deadlock, work around it by ordering lock
+	 * grabbing by pipe info address. Otherwise two different processes
+	 * could deadlock (one doing tee from A -> B, the other from B -> A).
+	 */
+	pipe_double_lock(ipipe, opipe);
+	if (counted)
+		opipe->room_waiters--;
+	return 0;
 }
 
 /*
@@ -1685,16 +1702,9 @@ retry:
 	if (ret)
 		return ret;
 
-	ret = opipe_prep(opipe, flags);
+	ret = opipe_prep(ipipe, opipe, flags);
 	if (ret)
 		return ret;
-
-	/*
-	 * Potential ABBA deadlock, work around it by ordering lock
-	 * grabbing by pipe info address. Otherwise two different processes
-	 * could deadlock (one doing tee from A -> B, the other from B -> A).
-	 */
-	pipe_double_lock(ipipe, opipe);
 
 	i_tail = ipipe->tail;
 	o_head = opipe->head;
@@ -1812,16 +1822,9 @@ retry:
 	if (ret)
 		return ret;
 
-	ret = opipe_prep(opipe, flags);
+	ret = opipe_prep(ipipe, opipe, flags);
 	if (ret)
 		return ret;
-
-	/*
-	 * Potential ABBA deadlock, work around it by ordering lock
-	 * grabbing by pipe info address. Otherwise two different processes
-	 * could deadlock (one doing tee from A -> B, the other from B -> A).
-	 */
-	pipe_double_lock(ipipe, opipe);
 
 	i_tail = ipipe->tail;
 	o_head = opipe->head;

@@ -92,6 +92,7 @@ struct anon_pipe_prealloc {
  *	@files: number of struct file referring this pipe (protected by ->i_lock)
  *	@reserved: number of free slots that are reserved
  *	@reserve_waiters: a resize waits for a reservation to be given back
+ *	@room_waiters: number of tasks that sleep for room
  *	@room_nospace: someone was told that there is no room
  *	@room_async: the same, and the write end wants SIGIO
  *	@wake_pending: wakeups to perform when the pipe is unlocked
@@ -117,6 +118,7 @@ struct pipe_inode_info {
 	unsigned int writers;
 	unsigned int files;
 	unsigned int reserved;
+	unsigned int room_waiters;
 	unsigned int r_counter;
 	unsigned int w_counter;
 	bool pseudo_edgetrigger;
