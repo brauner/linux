@@ -27,6 +27,7 @@
 #include <linux/watch_queue.h>
 #include <linux/sysctl.h>
 #include <linux/sort.h>
+#include <linux/sched/task.h>
 
 #include <linux/uaccess.h>
 #include <asm/ioctls.h>
@@ -93,22 +94,85 @@ void pipe_lock(struct pipe_inode_info *pipe)
 }
 EXPORT_SYMBOL(pipe_lock);
 
+/* pipe->claimed while the tail is kept for the first in line. */
+#define PIPE_CLAIM_HANDOFF	UINT_MAX
+
 /*
  * A task that is woken up with the pipe locked blocks on the pipe lock right
  * away. So such a wakeup is recorded in pipe->wake_pending and performed once
  * the pipe is unlocked.
  */
 #define PIPE_WAKE_WRITERS	BIT(0)	/* everyone on wr_wait */
+#define PIPE_WAKE_READERS	BIT(1)	/* everyone on rd_wait */
+#define PIPE_WAKE_SIGIO		BIT(2)	/* SIGIO for the readers */
+
+/*
+ * A claim or a turn has ended and the tail of @pipe, which is locked, is free:
+ * what is left is kept for whoever is first in line. Its wait entry is marked
+ * with WQ_FLAG_DONE and taken off the queue, like the page lock does it in
+ * wake_page_function(). Returns that task with a reference, or NULL if nothing
+ * is left or nobody is in line.
+ */
+static struct task_struct *pipe_hand_over(struct pipe_inode_info *pipe)
+{
+	struct task_struct *next = NULL;
+	struct wait_queue_entry *turn;
+
+	/* Lockless: a watch queue adds to its pipe without the pipe lock. */
+	if (pipe_is_empty_lockless(pipe))
+		return NULL;
+
+	spin_lock_irq(&pipe->rd_wait.lock);
+	list_for_each_entry(turn, &pipe->rd_wait.head, entry) {
+		/* Only a place in line has it: see pipe_ask_turn(). */
+		if (!(turn->flags & WQ_FLAG_CUSTOM))
+			continue;
+		next = get_task_struct(turn->private);
+		/* Its turn: pairs with the load in pipe_sleep_turn(). */
+		smp_store_release(&turn->flags, turn->flags | WQ_FLAG_DONE);
+		list_del_init_careful(&turn->entry);
+		break;
+	}
+	spin_unlock_irq(&pipe->rd_wait.lock);
+
+	if (next)
+		WRITE_ONCE(pipe->claimed, PIPE_CLAIM_HANDOFF);
+	return next;
+}
 
 static noinline void __pipe_unlock_wake(struct pipe_inode_info *pipe)
 {
 	unsigned int wake = pipe->wake_pending;
+	struct task_struct *next = NULL;
 
 	pipe->wake_pending = 0;
+	if (wake & PIPE_WAKE_READERS) {
+		if (!pipe->claimed)
+			next = pipe_hand_over(pipe);
+		/*
+		 * Claimed again or kept for @next: the wait of everyone else
+		 * isn't over. A tail that is kept can be read, so its SIGIO
+		 * stays.
+		 */
+		if (pipe->claimed) {
+			WRITE_ONCE(pipe->claim_waiters, true);
+			wake &= ~PIPE_WAKE_READERS;
+			if (!next)
+				wake &= ~PIPE_WAKE_SIGIO;
+		}
+	}
 	mutex_unlock(&pipe->mutex);
 
+	if (wake & PIPE_WAKE_READERS)
+		wake_up_all(&pipe->rd_wait);
+	if (wake & PIPE_WAKE_SIGIO)
+		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
 	if (wake & PIPE_WAKE_WRITERS)
 		wake_up_all(&pipe->wr_wait);
+	if (next) {
+		wake_up_process(next);
+		put_task_struct(next);
+	}
 }
 
 /* pipe_unlock() for a pipe that has files. */
@@ -404,6 +468,177 @@ static bool pipe_read_made_room(struct pipe_inode_info *pipe)
 	return pipe_check_space(pipe, &async) || async;
 }
 
+/* pipe_claimed() that found a claim: leave a mark for pipe_unclaim(). */
+bool __pipe_claimed(struct pipe_inode_info *pipe)
+{
+	WRITE_ONCE(pipe->claim_waiters, true);
+	/* Pairs with the smp_mb() in pipe_unclaim(). */
+	smp_mb();
+	return READ_ONCE(pipe->claimed);
+}
+
+/* Claim the @nr buffers at the tail of @pipe, which is locked. */
+void pipe_claim(struct pipe_inode_info *pipe, unsigned int nr)
+{
+	if (pipe->files)
+		WRITE_ONCE(pipe->claimed, nr);
+}
+
+/* End the claim on @pipe, which is locked, once what was used is removed. */
+void pipe_unclaim(struct pipe_inode_info *pipe)
+{
+	if (!pipe->files)
+		return;
+
+	WRITE_ONCE(pipe->claimed, 0);
+	/* Pairs with the smp_mb() in pipe_claimed(). */
+	smp_mb();
+	if (likely(!READ_ONCE(pipe->claim_waiters)))
+		return;
+	WRITE_ONCE(pipe->claim_waiters, false);
+	pipe->wake_pending |= PIPE_WAKE_READERS;
+	if (pipe_readable(pipe))
+		pipe->wake_pending |= PIPE_WAKE_SIGIO;
+}
+
+/*
+ * Whoever is in line only wants to hear that a claim is over. A wakeup for
+ * data or for room has a poll key and isn't for it.
+ */
+static int pipe_turn_wake(struct wait_queue_entry *turn, unsigned int mode,
+			  int sync, void *key)
+{
+	return key ? 0 : default_wake_function(turn, mode, sync, key);
+}
+
+/*
+ * Before sleeping on a claim, with @pipe locked: get in line, once. A place in
+ * line is a wait entry that stays on pipe->rd_wait until its task has the tail
+ * or gives up. pipe_hand_over() serves the first one.
+ */
+static void pipe_ask_turn(struct pipe_inode_info *pipe,
+			  struct wait_queue_entry *turn)
+{
+	if (!list_empty(&turn->entry))
+		return;
+	turn->flags = WQ_FLAG_CUSTOM;
+	spin_lock_irq(&pipe->rd_wait.lock);
+	__add_wait_queue_entry_tail(&pipe->rd_wait, turn);
+	spin_unlock_irq(&pipe->rd_wait.lock);
+}
+
+/*
+ * Sleep in line until the tail of @pipe is free or kept for us. Returns false
+ * if a signal came first.
+ */
+static bool pipe_sleep_turn(struct pipe_inode_info *pipe,
+			    struct wait_queue_entry *turn)
+{
+	bool ret = true;
+
+	for (;;) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		/* Kept for us: pairs with the store in pipe_hand_over(). */
+		if (smp_load_acquire(&turn->flags) & WQ_FLAG_DONE)
+			break;
+		if (!pipe_claimed(pipe))
+			break;
+		if (signal_pending(current)) {
+			ret = false;
+			break;
+		}
+		schedule();
+	}
+	__set_current_state(TASK_RUNNING);
+	return ret;
+}
+
+/* @pipe is locked again: end our turn, or leave the line for a free tail. */
+static void pipe_end_turn(struct pipe_inode_info *pipe,
+			  struct wait_queue_entry *turn)
+{
+	if (turn->flags & WQ_FLAG_DONE) {
+		pipe_unclaim(pipe);
+	} else if (!pipe->claimed && !list_empty(&turn->entry)) {
+		spin_lock_irq(&pipe->rd_wait.lock);
+		list_del_init(&turn->entry);
+		spin_unlock_irq(&pipe->rd_wait.lock);
+	}
+}
+
+/* A signal ended the wait: leave the line or pass on the turn that we got. */
+static void pipe_drop_turn(struct pipe_inode_info *pipe,
+			   struct wait_queue_entry *turn)
+{
+	bool ours;
+
+	/* pipe_hand_over() marks the entry under that lock. */
+	spin_lock_irq(&pipe->rd_wait.lock);
+	ours = turn->flags & WQ_FLAG_DONE;
+	if (!ours)
+		list_del_init(&turn->entry);
+	spin_unlock_irq(&pipe->rd_wait.lock);
+	if (likely(!ours))
+		return;
+
+	pipe_lock(pipe);
+	pipe_end_turn(pipe, turn);
+	pipe_unlock(pipe);
+}
+
+/**
+ * pipe_wait_unclaimed - wait in line until the tail of a pipe isn't claimed
+ * @pipe: the pipe, locked
+ * @nonblock: fail with -EAGAIN instead of waiting
+ *
+ * For a consumer that hasn't taken anything yet. Those who sleep here get the
+ * tail in the order in which they came. Returns without the pipe lock if it
+ * fails.
+ */
+int pipe_wait_unclaimed(struct pipe_inode_info *pipe, bool nonblock)
+{
+	DEFINE_WAIT_FUNC(turn, pipe_turn_wake);
+
+	while (pipe_claimed(pipe)) {
+		if (nonblock) {
+			pipe_unlock(pipe);
+			return -EAGAIN;
+		}
+		pipe_ask_turn(pipe, &turn);
+		pipe_unlock(pipe);
+		if (!pipe_sleep_turn(pipe, &turn)) {
+			pipe_drop_turn(pipe, &turn);
+			return -ERESTARTNOINTR;
+		}
+		pipe_lock(pipe);
+		pipe_end_turn(pipe, &turn);
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(pipe_wait_unclaimed);
+
+/*
+ * pipe_wait_unclaimed() for tee() and splice() between two pipes, both
+ * locked. Returns without either lock if it fails.
+ */
+int pipe_double_wait_unclaimed(struct pipe_inode_info *ipipe,
+			       struct pipe_inode_info *opipe)
+{
+	DEFINE_WAIT_FUNC(turn, pipe_turn_wake);
+
+	while (pipe_claimed(ipipe)) {
+		pipe_ask_turn(ipipe, &turn);
+		pipe_double_unlock(ipipe, opipe);
+		if (!pipe_sleep_turn(ipipe, &turn)) {
+			pipe_drop_turn(ipipe, &turn);
+			return -ERESTARTNOINTR;
+		}
+		pipe_double_lock(ipipe, opipe);
+		pipe_end_turn(ipipe, &turn);
+	}
+	return 0;
+}
+
 static inline unsigned int pipe_update_tail(struct pipe_inode_info *pipe,
 					    struct pipe_buffer *buf,
 					    unsigned int tail)
@@ -487,7 +722,7 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 		}
 #endif
 
-		if (!pipe_empty(head, tail)) {
+		if (!pipe_empty(head, tail) && !pipe_claimed(pipe)) {
 			struct pipe_buffer *buf = pipe_buf(pipe, tail);
 			size_t chars = buf->len;
 			size_t written;
@@ -539,7 +774,7 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 				continue;
 		}
 
-		if (!pipe->writers)
+		if (!pipe->claimed && !pipe->writers)
 			break;
 		if (ret)
 			break;
@@ -547,6 +782,14 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 		    (iocb->ki_flags & IOCB_NOWAIT)) {
 			ret = -EAGAIN;
 			break;
+		}
+		/* In line for a claimed tail. A signal restarts the read. */
+		if (pipe->claimed) {
+			ret = pipe_wait_unclaimed(pipe, false);
+			if (ret)
+				return ret;
+			wake_next_reader = true;
+			continue;
 		}
 		__pipe_unlock(pipe);
 		/*
@@ -885,7 +1128,8 @@ pipe_poll(struct file *filp, poll_table *wait)
 	idx.head_tail = READ_ONCE(pipe->head_tail);
 
 	mask = 0;
-	if (filp->f_mode & FMODE_READ) {
+	/* A claimed tail is neither data nor EOF yet. We're on rd_wait now. */
+	if ((filp->f_mode & FMODE_READ) && !pipe_claimed(pipe)) {
 		if (!pipe_empty(idx.head, idx.tail))
 			mask |= EPOLLIN | EPOLLRDNORM;
 		if (!READ_ONCE(pipe->writers) &&
@@ -1295,6 +1539,12 @@ SYSCALL_DEFINE1(pipe, int __user *, fildes)
  */
 void pipe_wait_readable(struct pipe_inode_info *pipe)
 {
+	/* Whoever sleeps for a claimed tail sleeps in line. */
+	if (pipe_claimed(pipe)) {
+		if (pipe_wait_unclaimed(pipe, false))
+			pipe_lock(pipe);
+		return;
+	}
 	pipe_unlock(pipe);
 	wait_event_interruptible(pipe->rd_wait, pipe_readable(pipe));
 	pipe_lock(pipe);
@@ -1649,14 +1899,15 @@ struct pipe_inode_info *get_pipe_info(struct file *file, bool for_splice)
 }
 
 /*
- * Wait for reservations if they are all that keeps the ring from shrinking to
- * @arg bytes. Returns an error without the pipe lock if the wait fails.
+ * Wait for claims and reservations if they are all that keeps the ring from
+ * shrinking to @arg bytes. Returns an error without the pipe lock if the wait
+ * fails.
  */
 static int pipe_shrink_wait(struct pipe_inode_info *pipe, unsigned int arg,
 			    bool nonblock)
 {
 	unsigned int nr_slots = round_pipe_size(arg) >> PAGE_SHIFT;
-	unsigned int usage;
+	unsigned int usage, claimed;
 	int ret;
 
 	if (!nr_slots || pipe_has_watch_queue(pipe))
@@ -1670,10 +1921,16 @@ static int pipe_shrink_wait(struct pipe_inode_info *pipe, unsigned int arg,
 
 	for (;;) {
 		usage = pipe_buf_usage(pipe);
+		/* A tail that is kept for someone has no buffers of its own. */
+		claimed = pipe->claimed == PIPE_CLAIM_HANDOFF ? 0 : pipe->claimed;
 		/* It fits as it is or it wouldn't fit without them either. */
-		if (nr_slots >= usage + pipe->reserved || nr_slots < usage)
+		if (nr_slots >= usage + pipe->reserved ||
+		    nr_slots < usage - claimed)
 			return 0;
-		ret = pipe_wait_unreserved(pipe);
+		if (pipe->claimed)
+			ret = pipe_wait_unclaimed(pipe, false);
+		else
+			ret = pipe_wait_unreserved(pipe);
 		if (ret)
 			return ret;
 	}

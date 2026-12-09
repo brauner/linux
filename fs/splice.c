@@ -1853,7 +1853,8 @@ static int ipipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
 /*
  * Make sure there's writeable room in @opipe. Wait for room if we can,
  * otherwise return an appropriate error. Room found with the lock held counts
- * as sleeping for it until both pipes are locked.
+ * as sleeping for it until both pipes are locked. Then wait for a claim on
+ * @ipipe to go.
  */
 static int opipe_prep(struct pipe_inode_info *ipipe,
 		      struct pipe_inode_info *opipe, unsigned int flags)
@@ -1885,7 +1886,9 @@ static int opipe_prep(struct pipe_inode_info *ipipe,
 	pipe_double_lock(ipipe, opipe);
 	if (counted)
 		opipe->room_waiters--;
-	return 0;
+	if (flags & SPLICE_F_NONBLOCK)
+		return 0;
+	return pipe_double_wait_unclaimed(ipipe, opipe);
 }
 
 /*
@@ -1932,9 +1935,9 @@ retry:
 
 		/*
 		 * Cannot make any progress, because either the input
-		 * pipe is empty or the output pipe is full.
+		 * pipe is empty or claimed or the output pipe is full.
 		 */
-		if (pipe_empty(i_head, i_tail) ||
+		if (pipe_empty(i_head, i_tail) || pipe_claimed(ipipe) ||
 		    pipe_full(o_head, o_tail, opipe->max_usage)) {
 			/* Already processed some buffers or can't wait, break */
 			if (ret || (flags & SPLICE_F_NONBLOCK)) {
@@ -2049,10 +2052,10 @@ retry:
 			break;
 
 		/*
-		 * If we have iterated all input buffers or run out of
-		 * output room, break.
+		 * If we have iterated all input buffers, they are claimed or
+		 * we have run out of output room, break.
 		 */
-		if (pipe_empty(i_head, i_tail) ||
+		if (pipe_empty(i_head, i_tail) || pipe_claimed(ipipe) ||
 		    pipe_full(o_head, o_tail, opipe->max_usage)) {
 			if (ret || (flags & SPLICE_F_NONBLOCK)) {
 				/* Short or refused for lack of room. */
