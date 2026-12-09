@@ -426,6 +426,8 @@ static int proc_root_readdir(struct file *file, struct dir_context *ctx)
 		int error = proc_readdir(file, ctx);
 		if (unlikely(error <= 0))
 			return error;
+		/* That was the end of the first part only. */
+		ctx->eof = false;
 		ctx->pos = FIRST_PROCESS_ENTRY;
 	}
 

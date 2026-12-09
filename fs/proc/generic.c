@@ -301,6 +301,7 @@ int proc_readdir_de(struct file *file, struct dir_context *ctx,
 	for (;;) {
 		if (!de) {
 			read_unlock(&proc_subdir_lock);
+			ctx->eof = true;
 			return 0;
 		}
 		if (!i)
@@ -317,6 +318,7 @@ int proc_readdir_de(struct file *file, struct dir_context *ctx,
 			de = pde_subdir_next(de);
 		}
 		read_unlock(&proc_subdir_lock);
+		ctx->eof = !de;
 		return !de;
 	}
 
@@ -336,6 +338,7 @@ int proc_readdir_de(struct file *file, struct dir_context *ctx,
 		de = next;
 	} while (de);
 	read_unlock(&proc_subdir_lock);
+	ctx->eof = true;
 	return 1;
 }
 
