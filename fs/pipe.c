@@ -321,7 +321,7 @@ static unsigned int __pipe_reserve(struct pipe_inode_info *pipe, unsigned int nr
  * How many free slots of @pipe, which is locked, may a fill take? All but one
  * for each task that sleeps for room.
  */
-static unsigned int pipe_room(const struct pipe_inode_info *pipe)
+unsigned int pipe_room(const struct pipe_inode_info *pipe)
 {
 	unsigned int room = pipe_free_slots(pipe);
 	unsigned int sleepers = pipe->room_waiters;

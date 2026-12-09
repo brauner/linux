@@ -1420,49 +1420,96 @@ static ssize_t __do_splice(struct file *in, loff_t __user *off_in,
 	return ret;
 }
 
-static ssize_t iter_to_pipe(struct iov_iter *from,
-			    struct pipe_inode_info *pipe)
+/*
+ * iov_iter_get_pages2() for the pages that are there: no page fault and no
+ * mmap_lock, so the pipe may stay locked. Stops at the first one that isn't.
+ */
+static ssize_t vmsplice_get_pages_fast(struct iov_iter *from,
+				       struct page **pages,
+				       unsigned int maxpages, size_t *start)
 {
-	struct pipe_buffer buf = {
-		.ops = &user_page_pipe_buf_ops,
-	};
-	size_t total = 0;
-	ssize_t ret = 0;
+	size_t len = min(iter_iov_len(from), iov_iter_count(from));
+	unsigned long addr = (unsigned long)iter_iov_addr(from);
+	int got;
 
-	while (iov_iter_count(from)) {
+	if (!len)
+		return 0;
+	*start = offset_in_page(addr);
+	maxpages = min_t(size_t, maxpages, DIV_ROUND_UP(len + *start, PAGE_SIZE));
+	got = get_user_pages_fast_only(addr - *start, maxpages, 0, pages);
+	if (got <= 0)
+		return 0;
+	len = min_t(size_t, len, got * PAGE_SIZE - *start);
+	iov_iter_advance(from, len);
+	return len;
+}
+
+/*
+ * Take references on up to @max pages behind @from and note in @bvec what of
+ * each goes into a pipe. With @fast only on those that are there. Returns the
+ * error that stopped it early, if any.
+ */
+static ssize_t vmsplice_get_pages(struct iov_iter *from, struct bio_vec *bvec,
+				  unsigned int max, unsigned int *nr, bool fast)
+{
+	unsigned int n = 0;
+	ssize_t left = 0;
+
+	while (n < max && iov_iter_count(from)) {
 		struct page *pages[16];
-		ssize_t left;
+		unsigned int maxpages;
 		size_t start;
-		int i, n;
+		int i, npages;
 
-		left = iov_iter_get_pages2(from, pages, ~0UL, 16, &start);
-		if (left <= 0) {
-			ret = left;
+		maxpages = min_t(unsigned int, max - n, ARRAY_SIZE(pages));
+		if (fast)
+			left = vmsplice_get_pages_fast(from, pages, maxpages,
+						       &start);
+		else
+			left = iov_iter_get_pages2(from, pages, ~0UL, maxpages,
+						   &start);
+		if (left <= 0)
 			break;
-		}
 
-		n = DIV_ROUND_UP(left + start, PAGE_SIZE);
-		for (i = 0; i < n; i++) {
-			int size = umin(left, PAGE_SIZE - start);
+		npages = DIV_ROUND_UP(left + start, PAGE_SIZE);
+		for (i = 0; i < npages; i++) {
+			size_t size = umin(left, PAGE_SIZE - start);
 
-			buf.page = pages[i];
-			buf.offset = start;
-			buf.len = size;
-			ret = add_to_pipe(pipe, &buf);
-			if (unlikely(ret < 0)) {
-				iov_iter_revert(from, left);
-				// this one got dropped by add_to_pipe()
-				while (++i < n)
-					put_page(pages[i]);
-				goto out;
-			}
-			total += ret;
+			bvec_set_page(&bvec[n++], pages[i], size, start);
 			left -= size;
 			start = 0;
 		}
 	}
-out:
-	return total ? total : ret;
+	*nr = n;
+	return left;
+}
+
+/*
+ * Link the @nr pages in @bvec into @pipe, which is locked and has room for
+ * them. They all show up at once.
+ */
+static size_t vmsplice_link_pages(struct pipe_inode_info *pipe,
+				  const struct bio_vec *bvec, unsigned int nr)
+{
+	unsigned int head = pipe->head;
+	size_t total = 0;
+	unsigned int n;
+
+	for (n = 0; n < nr; n++) {
+		if (WARN_ON_ONCE(pipe_full(head, pipe->tail, pipe->max_usage))) {
+			put_page(bvec[n].bv_page);
+			continue;
+		}
+		*pipe_buf(pipe, head++) = (struct pipe_buffer) {
+			.page	= bvec[n].bv_page,
+			.offset	= bvec[n].bv_offset,
+			.len	= bvec[n].bv_len,
+			.ops	= &user_page_pipe_buf_ops,
+		};
+		total += bvec[n].bv_len;
+	}
+	pipe->head = head;
+	return total;
 }
 
 static int pipe_to_user(struct pipe_inode_info *pipe, struct pipe_buffer *buf,
@@ -1508,12 +1555,21 @@ static ssize_t vmsplice_to_user(struct file *file, struct iov_iter *iter,
  * vmsplice splices a user address range into a pipe. It can be thought of
  * as splice-from-memory, where the regular splice is splice-from-file (or
  * to file). In both cases the output is a pipe, naturally.
+ *
+ * Pages that are there go in with the pipe locked. Getting at the others may
+ * need page faults, which aren't taken with the pipe locked. So reserve room
+ * for those first: one call is one piece in the pipe.
  */
 static ssize_t vmsplice_to_pipe(struct file *file, struct iov_iter *iter,
 				unsigned int flags)
 {
+	/* For a pipe of the usual size. vmsplice_get_pages() fills it in. */
+	struct bio_vec stack[PIPE_DEF_BUFFERS] __uninitialized;
+	struct bio_vec *bvec = stack;
 	struct pipe_inode_info *pipe;
-	ssize_t ret = 0;
+	unsigned int want, reserved = 0, nr = 0, more = 0;
+	size_t total;
+	ssize_t ret;
 
 	pipe = get_pipe_info(file, true);
 	if (!pipe)
@@ -1523,12 +1579,47 @@ static ssize_t vmsplice_to_pipe(struct file *file, struct iov_iter *iter,
 
 	pipe_lock(pipe);
 	ret = wait_for_space(pipe, flags);
-	if (!ret)
-		ret = iter_to_pipe(iter, pipe);
+	if (ret) {
+		pipe_unlock(pipe);
+		return ret;
+	}
+	want = min_t(unsigned int, iov_iter_npages(iter, pipe->max_usage),
+		     pipe_room(pipe));
+	if (want <= ARRAY_SIZE(stack))
+		vmsplice_get_pages(iter, bvec, want, &nr, true);
+	if (nr < want) {
+		/* Still @want slots: nothing changed under the lock. */
+		reserved = pipe_reserve(pipe, want);
+		pipe_unlock(pipe);
+
+		if (reserved > ARRAY_SIZE(stack))
+			bvec = kvmalloc_objs(*bvec, reserved);
+		if (bvec)
+			ret = vmsplice_get_pages(iter, bvec + nr, reserved - nr,
+						 &more, false);
+		else
+			ret = -ENOMEM;
+		nr += more;
+
+		/* The reservation goes back whatever happened. */
+		pipe_lock(pipe);
+		pipe_unreserve(pipe, reserved);
+	}
+	total = vmsplice_link_pages(pipe, bvec, nr);
+	/* Short for lack of room, even if a slot was left for others. */
+	if (nr == want && iov_iter_count(iter))
+		pipe_set_nospace(pipe);
+	/* Nobody was kept out by a call that fit without a reservation. */
+	if (reserved || iov_iter_count(iter))
+		pipe_end_reserve(pipe);
 	pipe_unlock(pipe);
-	if (ret > 0) {
+
+	if (bvec != stack)
+		kvfree(bvec);
+	if (total) {
 		wakeup_pipe_readers(pipe);
 		fsnotify_modify(file);
+		return total;
 	}
 	return ret;
 }
