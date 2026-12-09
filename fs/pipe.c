@@ -17,6 +17,7 @@
 #include <linux/pseudo_fs.h>
 #include <linux/magic.h>
 #include <linux/pipe_fs_i.h>
+#include <linux/bvec.h>
 #include <linux/uio.h>
 #include <linux/highmem.h>
 #include <linux/pagemap.h>
@@ -504,6 +505,117 @@ int pipe_wait_unclaimed(struct pipe_inode_info *pipe, bool nonblock)
 }
 EXPORT_SYMBOL_GPL(pipe_wait_unclaimed);
 
+/*
+ * Dropping the pipe lock in the middle
+ *
+ * Nobody lets go of the pipe lock while it owes someone a wakeup. Whoever
+ * drops it in the middle of a read or a write, to sleep, for a page fault or
+ * for I/O, pays first:
+ * - the other side, for what it did since it took the lock: a consumer that
+ *   made room wakes up the writers, a writer that added to a pipe that was
+ *   empty when it took the lock wakes up the readers;
+ * - the next waiter of its own side, if it was woken up exclusively and
+ *   leaves behind what that was for: room, or data that nobody has claimed.
+ * Whoever owns a claim or a reservation takes the pipe lock back
+ * uninterruptibly, as it has to give that back.
+ */
+
+/* Room was made in @pipe: tell those who wait for it. */
+static void pipe_wake_writers(struct pipe_inode_info *pipe)
+{
+	wake_up_interruptible_sync_poll(&pipe->wr_wait, EPOLLOUT | EPOLLWRNORM);
+	kill_fasync(&pipe->fasync_writers, SIGIO, POLL_OUT);
+}
+
+/*
+ * Let go of the pipe lock in the middle of a read, see "Dropping the pipe
+ * lock in the middle". @wake_next_reader may be NULL.
+ */
+static void pipe_read_unlock(struct pipe_inode_info *pipe, bool *wake_writers,
+			     bool *wake_next_reader)
+{
+	/* Not pipe_has_data(): that would mark our own claim. */
+	bool pass_on = wake_next_reader && *wake_next_reader &&
+		       !pipe->claimed && !pipe_is_empty(pipe);
+
+	pipe_unlock(pipe);
+	if (*wake_writers) {
+		*wake_writers = false;
+		pipe_wake_writers(pipe);
+	}
+	if (pass_on) {
+		*wake_next_reader = false;
+		wake_up_interruptible_sync_poll(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
+	}
+}
+
+/*
+ * How much of @max is in @pipe, which is locked, right now? A consumer that
+ * drops the lock for a page fault takes no more, as with the lock held
+ * throughout. A watch queue adds to its pipe without the lock anyway.
+ */
+size_t pipe_tail_bytes(struct pipe_inode_info *pipe, size_t max)
+{
+	unsigned int tail;
+	size_t bytes = 0;
+
+	if (pipe_has_watch_queue(pipe))
+		return max;
+
+	for (tail = pipe->tail;
+	     !pipe_empty(pipe->head, tail) && bytes < max; tail++)
+		bytes += pipe_buf(pipe, tail)->len;
+	return min(bytes, max);
+}
+
+/*
+ * A copy to @to with page faults disabled came up short at the buffer at the
+ * tail of @pipe, which is locked and confirmed. Claim it and those behind it
+ * that @total reaches, up to PIPE_DEF_BUFFERS, and copy them without the pipe
+ * lock from @bvec. Returns locked with the claim held and the number of
+ * buffers copied in full, out of *@nr. The caller removes those and calls
+ * pipe_unclaim(). If they are fewer than *@nr, the memory isn't there.
+ */
+unsigned int pipe_copy_tail_fault(struct pipe_inode_info *pipe,
+				  struct iov_iter *to, size_t total,
+				  struct bio_vec *bvec, unsigned int *nr,
+				  bool *wake_writers)
+{
+	/* Read ->head with a barrier vs post_one_notification() */
+	unsigned int head = smp_load_acquire(&pipe->head);
+	unsigned int tail = pipe->tail;
+	struct pipe_buffer *buf = pipe_buf(pipe, tail);
+	bool single = pipe_has_watch_queue(pipe) ||
+		      (buf->flags & PIPE_BUF_FLAG_PACKET);
+	unsigned int n = 0, i;
+
+	for (;;) {
+		size_t len = min_t(size_t, buf->len, total);
+
+		bvec_set_page(&bvec[n++], buf->page, len, buf->offset);
+		total -= len;
+
+		if (single || !total || n == PIPE_DEF_BUFFERS ||
+		    pipe_empty(head, tail + n))
+			break;
+		buf = pipe_buf(pipe, tail + n);
+		if (!buf->len || (buf->flags & PIPE_BUF_FLAG_PACKET) ||
+		    pipe_buf_confirm(pipe, buf))
+			break;
+	}
+	*nr = n;
+
+	pipe_claim(pipe, n);
+	pipe_read_unlock(pipe, wake_writers, NULL);
+	for (i = 0; i < n; i++) {
+		if (copy_page_to_iter(bvec[i].bv_page, bvec[i].bv_offset,
+				      bvec[i].bv_len, to) < bvec[i].bv_len)
+			break;
+	}
+	pipe_lock(pipe);
+	return i;
+}
+
 static inline unsigned int pipe_update_tail(struct pipe_inode_info *pipe,
 					    struct pipe_buffer *buf,
 					    unsigned int tail)
@@ -534,13 +646,111 @@ static inline unsigned int pipe_update_tail(struct pipe_inode_info *pipe,
 	return tail;
 }
 
+/*
+ * Take @chars bytes out of the buffer at *@tail of @pipe, which is locked.
+ * Returns true if it was a packet, which goes whole and ends the read.
+ */
+static bool anon_pipe_consume(struct pipe_inode_info *pipe, unsigned int head,
+			      unsigned int *tail, size_t chars,
+			      bool *wake_writer)
+{
+	struct pipe_buffer *buf = pipe_buf(pipe, *tail);
+	bool packet = buf->flags & PIPE_BUF_FLAG_PACKET;
+
+	buf->offset += chars;
+	buf->len -= chars;
+	if (packet)
+		buf->len = 0;
+
+	if (!buf->len) {
+		bool was_full = pipe_full(head, *tail, pipe->max_usage);
+
+		*tail = pipe_update_tail(pipe, buf, *tail);
+		if (was_full && pipe_read_made_room(pipe))
+			*wake_writer = true;
+	}
+	return packet;
+}
+
+/*
+ * The memory of a read needs page faults: copy a batch without the pipe lock
+ * and take it out. Returns the bytes read and sets @stop if the read is over.
+ */
+static noinline size_t anon_pipe_read_fault(struct pipe_inode_info *pipe,
+					    struct iov_iter *to,
+					    size_t total_len, bool *stop,
+					    bool *wake_writer)
+{
+	struct bio_vec bvec[PIPE_DEF_BUFFERS] __uninitialized;
+	unsigned int head, tail, copied, nr, i;
+	size_t ret = 0;
+
+	copied = pipe_copy_tail_fault(pipe, to, total_len, bvec, &nr,
+				      wake_writer);
+
+	/* Writers may have added to what may be a new ring. */
+	head = smp_load_acquire(&pipe->head);
+	tail = pipe->tail;
+	for (i = 0; i < copied; i++) {
+		unsigned int old_tail = tail;
+
+		ret += bvec[i].bv_len;
+		if (anon_pipe_consume(pipe, head, &tail, bvec[i].bv_len,
+				      wake_writer))
+			*stop = true;
+		/* Only the last buffer of a batch can have data left. */
+		if (tail == old_tail && WARN_ON_ONCE(i + 1 < copied))
+			break;
+	}
+	pipe_unclaim(pipe);
+	if (copied < nr)
+		*stop = true;
+	return ret;
+}
+
+#ifdef CONFIG_WATCH_QUEUE
+/*
+ * The notification of a loss needs a page fault: copy it without the pipe
+ * lock. Returns 1 to go on, 0 if the read is over, or an error without the
+ * pipe lock.
+ */
+static noinline int anon_pipe_read_loss_fault(struct pipe_inode_info *pipe,
+					      struct iov_iter *to,
+					      struct watch_notification *n,
+					      ssize_t *ret, size_t *total_len,
+					      bool *wake_writer,
+					      bool *wake_next_reader)
+{
+	size_t copied;
+
+	pipe_read_unlock(pipe, wake_writer, wake_next_reader);
+	copied = copy_to_iter(n, sizeof(*n), to);
+	if (__pipe_lock_killable(pipe))
+		return -ERESTARTSYS;
+	if (copied != sizeof(*n)) {
+		if (*ret == 0)
+			*ret = -EFAULT;
+		return 0;
+	}
+	/* Unless someone else got to report the loss. */
+	if (pipe->note_loss) {
+		*ret += sizeof(*n);
+		*total_len -= sizeof(*n);
+		pipe->note_loss = false;
+	} else {
+		iov_iter_revert(to, sizeof(*n));
+	}
+	return 1;
+}
+#endif
+
 static ssize_t
 anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 {
 	size_t total_len = iov_iter_count(to);
 	struct file *filp = iocb->ki_filp;
 	struct pipe_inode_info *pipe = filp->private_data;
-	bool wake_writer = false, wake_next_reader = false;
+	bool wake_writer = false, wake_next_reader = false, faulted = false;
 	ssize_t ret;
 
 	/* Null read succeeds. */
@@ -567,6 +777,7 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 #ifdef CONFIG_WATCH_QUEUE
 		if (pipe->note_loss) {
 			struct watch_notification n;
+			size_t copied;
 
 			if (total_len < 8) {
 				if (ret == 0)
@@ -577,10 +788,26 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 			n.type = WATCH_TYPE_META;
 			n.subtype = WATCH_META_LOSS_NOTIFICATION;
 			n.info = watch_sizeof(n);
-			if (copy_to_iter(&n, sizeof(n), to) != sizeof(n)) {
-				if (ret == 0)
-					ret = -EFAULT;
-				break;
+			pagefault_disable();
+			copied = copy_to_iter(&n, sizeof(n), to);
+			pagefault_enable();
+			if (unlikely(copied != sizeof(n))) {
+				int err;
+
+				iov_iter_revert(to, copied);
+				err = anon_pipe_read_loss_fault(pipe, to, &n, &ret,
+								&total_len,
+								&wake_writer,
+								&wake_next_reader);
+				if (err < 0) {
+					if (ret == 0)
+						ret = err;
+					goto out_unlocked;
+				}
+				if (!err)
+					break;
+				/* The pipe may look different now. */
+				continue;
 			}
 			ret += sizeof(n);
 			total_len -= sizeof(n);
@@ -591,7 +818,7 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 		if (!pipe_empty(head, tail) && !pipe_claimed(pipe)) {
 			struct pipe_buffer *buf = pipe_buf(pipe, tail);
 			size_t chars = buf->len;
-			size_t written;
+			size_t written = 0;
 			int error;
 
 			if (chars > total_len) {
@@ -610,30 +837,48 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 				break;
 			}
 
-			written = copy_page_to_iter(buf->page, buf->offset, chars, to);
+			/*
+			 * No page faults with the pipe locked. Memory that
+			 * needed one once likely needs more: don't even try.
+			 */
+			if (likely(!faulted))
+				written = copy_page_to_iter_nofault(buf->page,
+								    buf->offset,
+								    chars, to);
 			if (unlikely(written < chars)) {
-				if (!ret)
-					ret = -EFAULT;
-				break;
+				bool stop = false;
+				size_t n;
+
+				/* This buffer and more without the pipe lock. */
+				iov_iter_revert(to, written);
+				if (!faulted) {
+					total_len = pipe_tail_bytes(pipe,
+								    total_len);
+					faulted = true;
+				}
+				n = anon_pipe_read_fault(pipe, to, total_len,
+							 &stop, &wake_writer);
+				ret += n;
+				total_len -= n;
+				if (stop) {
+					if (!ret)
+						ret = -EFAULT;
+					break;
+				}
+				/* More to do? The pipe may look different now. */
+				if (!total_len)
+					break;
+				/* Read ->head with a barrier vs post_one_notification() */
+				if (pipe_empty(smp_load_acquire(&pipe->head), pipe->tail))
+					break;
+				continue;
 			}
 			ret += chars;
-			buf->offset += chars;
-			buf->len -= chars;
-
-			/* Was it a packet buffer? Clean up and exit */
-			if (buf->flags & PIPE_BUF_FLAG_PACKET) {
-				total_len = chars;
-				buf->len = 0;
-			}
-
-			if (!buf->len) {
-				bool was_full = pipe_full(head, tail, pipe->max_usage);
-
-				tail = pipe_update_tail(pipe, buf, tail);
-				if (was_full && pipe_read_made_room(pipe))
-					wake_writer = true;
-			}
 			total_len -= chars;
+			/* Was it a packet buffer? Then we're done. */
+			if (anon_pipe_consume(pipe, head, &tail, chars,
+					      &wake_writer))
+				break;
 			if (!total_len)
 				break;	/* common path: read succeeded */
 			if (!pipe_empty(head, tail))	/* More to do? */

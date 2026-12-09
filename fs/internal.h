@@ -15,6 +15,7 @@ struct shrink_control;
 struct fs_context;
 struct pipe_inode_info;
 struct iov_iter;
+struct bio_vec;
 struct mnt_idmap;
 struct ns_common;
 
@@ -250,6 +251,11 @@ bool pipe_has_data(struct pipe_inode_info *pipe);
 bool pipe_claimed(struct pipe_inode_info *pipe);
 void pipe_claim(struct pipe_inode_info *pipe, unsigned int nr);
 void pipe_unclaim(struct pipe_inode_info *pipe);
+size_t pipe_tail_bytes(struct pipe_inode_info *pipe, size_t max);
+unsigned int pipe_copy_tail_fault(struct pipe_inode_info *pipe,
+				  struct iov_iter *to, size_t total,
+				  struct bio_vec *bvec, unsigned int *nr,
+				  bool *wake_writers);
 
 /*
  * fs_pin.c
