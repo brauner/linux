@@ -995,6 +995,12 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		return ret;
 
 	/*
+	 * The buffers we add are only seen once @head is stored in the pipe.
+	 * That is done when we are through or have to wait for room.
+	 */
+	head = pipe->head;
+
+	/*
 	 * Whether someone still reads is looked at now and each time we come
 	 * back from waiting for room. A reader that goes away while we copy
 	 * doesn't cut short a write that there is room for.
@@ -1014,7 +1020,6 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	 * page-aligns the rest of the writes for large writes
 	 * spanning multiple pages.
 	 */
-	head = pipe->head;
 	was_empty = pipe_empty(head, pipe->tail);
 	chars = total_len & (PAGE_SIZE-1);
 	if (chars && !was_empty) {
@@ -1040,7 +1045,6 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	}
 
 	for (;;) {
-		head = pipe->head;
 		if (!pipe_full(head, pipe->tail, pipe->max_usage)) {
 			struct page *page;
 			int copied;
@@ -1060,9 +1064,8 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 				break;
 			}
 
-			pipe->head = head + 1;
-			/* Insert it into the buffer array */
 			anon_pipe_buf_init(pipe_buf(pipe, head), filp, page, copied);
+			head++;
 			ret += copied;
 
 			if (!iov_iter_count(from))
@@ -1070,6 +1073,9 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 
 			continue;
 		}
+
+		/* What went in so far can be read while we wait. */
+		pipe->head = head;
 
 		/* Wait for buffer space to become available. */
 		if ((filp->f_flags & O_NONBLOCK) ||
@@ -1105,7 +1111,8 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 			goto out_unlocked;
 		}
 		atomic_dec(&pipe->room_waiters);
-		was_empty = pipe_is_empty(pipe);
+		head = pipe->head;
+		was_empty = pipe_empty(head, pipe->tail);
 		if (!READ_ONCE(pipe->readers)) {
 			if ((iocb->ki_flags & IOCB_NOSIGNAL) == 0)
 				send_sig(SIGPIPE, current, 0);
@@ -1115,6 +1122,7 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		}
 	}
 out:
+	pipe->head = head;
 	if (pipe_is_full(pipe))
 		wake_next_writer = false;
 	anon_pipe_trim_and_unlock(pipe);
