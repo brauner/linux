@@ -1902,7 +1902,9 @@ static ssize_t fuse_dev_splice_write(struct pipe_inode_info *pipe,
 	if (!fud)
 		return -EPERM;
 
-	pipe_lock(pipe);
+	ret = pipe_lock_killable(pipe);
+	if (ret)
+		return ret;
 
 	head = pipe->head;
 	tail = pipe->tail;
