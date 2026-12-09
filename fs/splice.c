@@ -447,8 +447,8 @@ static int splice_from_pipe_next(struct pipe_inode_info *pipe, struct splice_des
 		return -ERESTARTSYS;
 
 repeat:
-	while (pipe_is_empty(pipe)) {
-		if (!pipe->writers)
+	while (!pipe_has_data(pipe)) {
+		if (pipe_is_empty(pipe) && !pipe->writers)
 			return 0;
 
 		if (sd->num_spliced)
@@ -744,9 +744,9 @@ ssize_t splice_to_socket(struct pipe_inode_info *pipe, struct file *out,
 		if (signal_pending(current))
 			break;
 
-		while (pipe_is_empty(pipe)) {
+		while (!pipe_has_data(pipe)) {
 			ret = 0;
-			if (!pipe->writers)
+			if (pipe_is_empty(pipe) && !pipe->writers)
 				goto out;
 
 			if (spliced)
