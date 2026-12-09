@@ -750,6 +750,7 @@ ssize_t splice_to_socket(struct pipe_inode_info *pipe, struct file *out,
 	struct msghdr msg = {};
 	ssize_t ret = 0;
 	size_t spliced = 0;
+	unsigned int end = 0;
 	bool need_wakeup = false;
 
 	pipe_lock(pipe);
@@ -790,7 +791,11 @@ ssize_t splice_to_socket(struct pipe_inode_info *pipe, struct file *out,
 			pipe_wait_readable(pipe);
 		}
 
-		head = pipe->head;
+		/* No more than the pipe holds now, as with the pipe locked. */
+		if (!spliced)
+			end = pipe->head;
+
+		head = pipe_end(pipe, end);
 		tail = pipe->tail;
 
 		while (!pipe_empty(head, tail)) {
@@ -824,16 +829,28 @@ ssize_t splice_to_socket(struct pipe_inode_info *pipe, struct file *out,
 		msg.msg_flags = MSG_SPLICE_PAGES;
 		if (flags & SPLICE_F_MORE)
 			msg.msg_flags |= MSG_MORE;
-		if (remain && pipe_occupancy(pipe->head, tail) > 0)
+		if (remain && pipe_occupancy(head, tail) > 0)
 			msg.msg_flags |= MSG_MORE;
 		if (out->f_flags & O_NONBLOCK)
 			msg.msg_flags |= MSG_DONTWAIT;
 
 		iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bvec, bc,
 			      len - remain);
+
+		/* The socket can take its time, don't keep the pipe locked for it. */
+		pipe_claim(pipe, tail - pipe->tail);
+		pipe_unlock(pipe);
+		if (need_wakeup) {
+			wakeup_pipe_writers(pipe);
+			need_wakeup = false;
+		}
 		ret = sock_sendmsg(sock, &msg);
-		if (ret <= 0)
+		pipe_lock(pipe);
+
+		if (ret <= 0) {
+			pipe_unclaim(pipe);
 			break;
+		}
 
 		spliced += ret;
 		len -= ret;
@@ -857,6 +874,7 @@ ssize_t splice_to_socket(struct pipe_inode_info *pipe, struct file *out,
 			if (pipe->files)
 				need_wakeup = true;
 		}
+		pipe_unclaim(pipe);
 	}
 
 out:
