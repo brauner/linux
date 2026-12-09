@@ -1657,26 +1657,8 @@ static int opipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
 	if (!pipe_is_full(pipe))
 		return 0;
 
-	ret = 0;
 	pipe_lock(pipe);
-
-	while (pipe_is_full(pipe)) {
-		if (!READ_ONCE(pipe->readers)) {
-			send_sig(SIGPIPE, current, 0);
-			ret = -EPIPE;
-			break;
-		}
-		if (flags & SPLICE_F_NONBLOCK) {
-			ret = -EAGAIN;
-			break;
-		}
-		if (signal_pending(current)) {
-			ret = -ERESTARTSYS;
-			break;
-		}
-		pipe_wait_writable(pipe);
-	}
-
+	ret = wait_for_space(pipe, flags);
 	pipe_unlock(pipe);
 	return ret;
 }
