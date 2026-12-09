@@ -400,12 +400,13 @@ static ssize_t ovl_splice_read(struct file *in, loff_t *ppos,
 }
 
 /*
- * Calling iter_file_splice_write() directly from overlay's f_op may deadlock
- * due to lock order inversion between pipe->mutex in iter_file_splice_write()
- * and file_start_write(realfile) in ovl_write_iter().
+ * iter_file_splice_write() used to call ->write_iter() with pipe->mutex held.
+ * As overlay's f_op it could deadlock due to lock order inversion between
+ * pipe->mutex and file_start_write(realfile) in ovl_write_iter(). It drops
+ * pipe->mutex for ->write_iter() now.
  *
- * So do everything ovl_write_iter() does and call iter_file_splice_write() on
- * the real file.
+ * We still do everything ovl_write_iter() does and call
+ * iter_file_splice_write() on the real file.
  */
 static ssize_t ovl_splice_write(struct pipe_inode_info *pipe, struct file *out,
 				loff_t *ppos, size_t len, unsigned int flags)

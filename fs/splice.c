@@ -44,6 +44,10 @@
  * indicate they support non-blocking reads or writes, we must clear it
  * here if set to avoid blocking other users of this pipe if splice is
  * being done on it.
+ *
+ * Splice can still sleep with the pipe locked for as long as someone else
+ * likes: in pipe_buf_confirm() on a page cache folio that stopped being
+ * uptodate, in the ->release() of an smc buffer and in memory allocations.
  */
 static noinline void pipe_clear_nowait(struct file *file)
 {
@@ -950,8 +954,9 @@ static ssize_t do_splice_read(struct file *in, loff_t *ppos,
  * @flags:	Splice modifier flags (SPLICE_F_*)
  *
  * Splice the requested amount of data from the input file to the pipe.  This
- * is synchronous as the caller must hold the pipe lock across the entire
- * operation.
+ * is synchronous.  If anyone else can see @pipe the caller must hold the pipe
+ * lock.  splice() and sendfile() read into the private pipe of the task
+ * instead, see splice_file_to_pipe().
  *
  * If successful, it returns the amount of data spliced, 0 if it hit the EOF or
  * a hole and a negative error code otherwise.
