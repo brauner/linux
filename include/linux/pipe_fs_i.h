@@ -89,6 +89,8 @@ struct anon_pipe_prealloc {
  *	@readers: number of current readers of this pipe (protected by ->i_lock)
  *	@writers: number of current writers of this pipe (protected by ->i_lock)
  *	@files: number of struct file referring this pipe (protected by ->i_lock)
+ *	@claimed: number of buffers at the tail that a consumer has claimed
+ *	@claim_waiters: someone was turned away by a claim
  *	@reserved: number of free slots that are reserved
  *	@reserve_waiters: a resize waits for a reservation to be given back
  *	@room_waiters: number of tasks that sleep for room
@@ -115,11 +117,13 @@ struct pipe_inode_info {
 	unsigned int readers;
 	unsigned int writers;
 	unsigned int files;
+	unsigned int claimed;
 	unsigned int reserved;
 	atomic_t room_waiters;
 	unsigned int r_counter;
 	unsigned int w_counter;
 	bool pseudo_edgetrigger;
+	bool claim_waiters;
 	bool reserve_waiters;
 	bool room_nospace;
 	bool room_async;
@@ -305,6 +309,9 @@ void pipe_unlock(struct pipe_inode_info *);
 /* Wait for a pipe to be readable/writable while dropping the pipe lock */
 void pipe_wait_readable(struct pipe_inode_info *);
 void pipe_wait_writable(struct pipe_inode_info *);
+
+/* Wait until nobody uses the buffers at the tail without the pipe lock */
+int __must_check pipe_wait_unclaimed(struct pipe_inode_info *pipe, bool nonblock);
 
 struct pipe_inode_info *alloc_pipe_info(void);
 void free_pipe_info(struct pipe_inode_info *);

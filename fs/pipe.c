@@ -282,12 +282,14 @@ static const struct pipe_buf_operations anon_pipe_buf_ops = {
 };
 
 /* Done while waiting without holding the pipe lock - thus the READ_ONCE() */
-static inline bool pipe_readable(const struct pipe_inode_info *pipe)
+static inline bool pipe_readable(struct pipe_inode_info *pipe)
 {
 	union pipe_index idx = { .head_tail = READ_ONCE(pipe->head_tail) };
-	unsigned int writers = READ_ONCE(pipe->writers);
 
-	return !pipe_empty(idx.head, idx.tail) || !writers;
+	/* Claimed buffers can't be read and may be left behind: no EOF either. */
+	if (!pipe_empty(idx.head, idx.tail))
+		return !pipe_claimed(pipe);
+	return !READ_ONCE(pipe->writers);
 }
 
 /*
@@ -417,11 +419,90 @@ static bool pipe_read_made_room(struct pipe_inode_info *pipe)
 	return pipe_check_space(pipe, &async) || async;
 }
 
+/*
+ * Claims
+ *
+ * A consumer that drops the pipe lock to write buffers out or to copy them to
+ * memory that faults first claims them with pipe_claim(): the first
+ * pipe->claimed buffers from the tail. They stay in the ring, writers go on
+ * as before, and only the owner removes them, once it has the pipe lock again
+ * and before it calls pipe_unclaim(). Everyone else who wants data treats a
+ * claimed tail like an empty pipe that has writers. Whoever is turned away
+ * leaves a mark in pipe_claimed() and pipe_unclaim() wakes up pipe->rd_wait
+ * and sends SIGIO only if it finds it. pipe_claimed() stores the mark and
+ * looks at the claim again, pipe_unclaim() stores the end of the claim and
+ * looks at the mark, with a full barrier in between on both sides. Whoever is
+ * going to sleep is on pipe->rd_wait before it looks. Nobody else sees the
+ * private pipe of a task, so it is never claimed.
+ */
+
+/* Is the tail of @pipe claimed? Leaves a mark if it is, see "Claims". */
+bool pipe_claimed(struct pipe_inode_info *pipe)
+{
+	if (likely(!READ_ONCE(pipe->claimed)))
+		return false;
+
+	WRITE_ONCE(pipe->claim_waiters, true);
+	/* Pairs with the smp_mb() in pipe_unclaim(). */
+	smp_mb();
+	return READ_ONCE(pipe->claimed);
+}
+
 /* Does @pipe have data that can be taken out? */
 bool pipe_has_data(struct pipe_inode_info *pipe)
 {
-	return !pipe_is_empty(pipe);
+	return !pipe_is_empty(pipe) && !pipe_claimed(pipe);
 }
+
+/* Claim the first @nr buffers of @pipe, which is locked, see "Claims". */
+void pipe_claim(struct pipe_inode_info *pipe, unsigned int nr)
+{
+	if (pipe->files)
+		WRITE_ONCE(pipe->claimed, nr);
+}
+
+/* End the claim on @pipe, which is locked, once what was used is removed. */
+void pipe_unclaim(struct pipe_inode_info *pipe)
+{
+	if (!pipe->files)
+		return;
+
+	WRITE_ONCE(pipe->claimed, 0);
+	/* Pairs with the smp_mb() in pipe_claimed(). */
+	smp_mb();
+	if (likely(!READ_ONCE(pipe->claim_waiters)))
+		return;
+	WRITE_ONCE(pipe->claim_waiters, false);
+	wake_up_all(&pipe->rd_wait);
+	if (pipe_readable(pipe))
+		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
+}
+
+/**
+ * pipe_wait_unclaimed - wait until nobody has claimed the tail of a pipe
+ * @pipe: the pipe, locked
+ * @nonblock: fail with -EAGAIN instead of waiting
+ *
+ * For a consumer that doesn't wait for data and hasn't taken anything yet.
+ * Returns without the pipe lock if it fails.
+ */
+int pipe_wait_unclaimed(struct pipe_inode_info *pipe, bool nonblock)
+{
+	int ret;
+
+	while (pipe_claimed(pipe)) {
+		pipe_unlock(pipe);
+		if (nonblock)
+			return -EAGAIN;
+		if (wait_event_interruptible(pipe->rd_wait, !pipe_claimed(pipe)))
+			return -ERESTARTNOINTR;
+		ret = pipe_lock_killable(pipe);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(pipe_wait_unclaimed);
 
 static inline unsigned int pipe_update_tail(struct pipe_inode_info *pipe,
 					    struct pipe_buffer *buf,
@@ -507,7 +588,7 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 		}
 #endif
 
-		if (!pipe_empty(head, tail)) {
+		if (!pipe_empty(head, tail) && !pipe_claimed(pipe)) {
 			struct pipe_buffer *buf = pipe_buf(pipe, tail);
 			size_t chars = buf->len;
 			size_t written;
@@ -559,7 +640,7 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 				continue;
 		}
 
-		if (!READ_ONCE(pipe->writers))
+		if (!pipe->claimed && !READ_ONCE(pipe->writers))
 			break;
 		if (ret)
 			break;
@@ -924,7 +1005,11 @@ pipe_poll(struct file *filp, poll_table *wait)
 	idx.head_tail = READ_ONCE(pipe->head_tail);
 
 	mask = 0;
-	if (filp->f_mode & FMODE_READ) {
+	/*
+	 * A claimed tail is neither data nor EOF yet, see "Claims". We are on
+	 * rd_wait by now.
+	 */
+	if ((filp->f_mode & FMODE_READ) && !pipe_claimed(pipe)) {
 		if (!pipe_empty(idx.head, idx.tail))
 			mask |= EPOLLIN | EPOLLRDNORM;
 		if (!READ_ONCE(pipe->writers) && filp->f_pipe != pipe->w_counter)
@@ -1753,10 +1838,11 @@ struct pipe_inode_info *get_pipe_info(struct file *file, bool for_splice)
 }
 
 /*
- * If reserved slots are all that keeps the ring from shrinking to @arg bytes,
- * wait for them to go. With @nonblock the resize fails with -EBUSY instead,
- * and the caller is told when they are given back. Returns an error without
- * the pipe lock if a signal ends the wait.
+ * If claimed buffers or reserved slots are all that keeps the ring from
+ * shrinking to @arg bytes, wait for them to go. With @nonblock the resize
+ * fails with -EBUSY instead, and the caller is told when reserved slots are
+ * given back. Returns an error without the pipe lock if a signal ends the
+ * wait.
  */
 static int pipe_shrink_wait(struct pipe_inode_info *pipe, unsigned int arg,
 			    bool nonblock)
@@ -1777,9 +1863,13 @@ static int pipe_shrink_wait(struct pipe_inode_info *pipe, unsigned int arg,
 	for (;;) {
 		usage = pipe_buf_usage(pipe);
 		/* It fits as it is or it wouldn't fit without them either. */
-		if (nr_slots >= usage + pipe->reserved || nr_slots < usage)
+		if (nr_slots >= usage + pipe->reserved ||
+		    nr_slots < usage - pipe->claimed)
 			return 0;
-		ret = pipe_wait_unreserved(pipe);
+		if (pipe->claimed)
+			ret = pipe_wait_unclaimed(pipe, false);
+		else
+			ret = pipe_wait_unreserved(pipe);
 		if (ret)
 			return ret;
 	}

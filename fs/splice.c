@@ -1923,9 +1923,9 @@ retry:
 
 		/*
 		 * Cannot make any progress, because either the input
-		 * pipe is empty or the output pipe is full.
+		 * pipe is empty or claimed or the output pipe is full.
 		 */
-		if (pipe_empty(i_head, i_tail) ||
+		if (pipe_empty(i_head, i_tail) || pipe_claimed(ipipe) ||
 		    pipe_full(o_head, o_tail, opipe->max_usage)) {
 			/* Already processed some buffers or can't wait, break */
 			if (ret || (flags & SPLICE_F_NONBLOCK)) {
@@ -2054,10 +2054,10 @@ retry:
 			break;
 
 		/*
-		 * If we have iterated all input buffers or run out of
-		 * output room, break.
+		 * If we have iterated all input buffers, they are claimed or
+		 * we have run out of output room, break.
 		 */
-		if (pipe_empty(i_head, i_tail) ||
+		if (pipe_empty(i_head, i_tail) || pipe_claimed(ipipe) ||
 		    pipe_full(o_head, o_tail, opipe->max_usage)) {
 			if (ret || (flags & SPLICE_F_NONBLOCK)) {
 				/* Short or refused for lack of room. */
