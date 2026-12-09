@@ -2092,6 +2092,7 @@ out:
 	up_read(&root->kernfs_rwsem);
 	file->private_data = NULL;
 	ctx->pos = INT_MAX;
+	ctx->eof = true;
 	return 0;
 }
 

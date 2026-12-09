@@ -368,6 +368,11 @@ loff_t vfs_llseek(struct file *file, loff_t offset, int whence)
 {
 	if (!(file->f_mode & FMODE_LSEEK))
 		return -ESPIPE;
+	if (unlikely(file->f_mode & FMODE_DIR_EOF)) {
+		spin_lock(&file->f_lock);
+		file->f_mode &= ~FMODE_DIR_EOF;
+		spin_unlock(&file->f_lock);
+	}
 	return file->f_op->llseek(file, offset, whence);
 }
 EXPORT_SYMBOL(vfs_llseek);

@@ -1317,6 +1317,7 @@ static int nfs_readdir(struct file *file, struct dir_context *ctx)
 	memcpy(dir_ctx->verf, desc->verf, sizeof(dir_ctx->verf));
 	spin_unlock(&file->f_lock);
 out_free:
+	ctx->eof = desc->eof;
 	kfree(desc);
 
 out:

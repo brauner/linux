@@ -238,6 +238,7 @@ static int __dcache_readdir(struct file *file,  struct dir_context *ctx,
 		dentry = __dcache_find_get_entry(parent, idx++, &cache_ctl);
 		if (!dentry) {
 			dfi->file_info.flags |= CEPH_F_ATEND;
+			ctx->eof = true;
 			err = 0;
 			break;
 		}
@@ -611,6 +612,7 @@ more:
 		goto more;
 	}
 	dfi->file_info.flags |= CEPH_F_ATEND;
+	ctx->eof = true;
 
 	/*
 	 * if dir_release_count still matches the dir, no dentries

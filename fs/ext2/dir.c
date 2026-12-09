@@ -320,6 +320,7 @@ ext2_readdir(struct file *file, struct dir_context *ctx)
 		}
 		folio_release_kmap(folio, kaddr);
 	}
+	ctx->eof = true;
 	return 0;
 }
 

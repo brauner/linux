@@ -334,6 +334,7 @@ next_block:
 		brelse(bh);
 		bh = NULL;
 	}
+	ctx->eof = true;
 done:
 	err = 0;
 errout:
@@ -652,6 +653,7 @@ static int ext4_dx_readdir(struct file *file, struct dir_context *ctx)
 	}
 finished:
 	info->last_pos = ctx->pos;
+	ctx->eof = ctx->pos == ext4_get_htree_eof(file);
 	return ret < 0 ? ret : 0;
 }
 

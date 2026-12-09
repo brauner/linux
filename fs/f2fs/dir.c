@@ -1146,6 +1146,7 @@ static int f2fs_readdir(struct file *file, struct dir_context *ctx)
 
 		n++;
 	}
+	ctx->eof = !err;
 out_free:
 	fscrypt_fname_free_buffer(&fstr);
 out:

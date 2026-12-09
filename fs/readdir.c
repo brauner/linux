@@ -289,6 +289,17 @@ SYSCALL_DEFINE3(old_readdir, unsigned int, fd,
 static_assert(GETDENTS_BUFSIZE >=
 	      ALIGN(sizeof(struct linux_dirent64) + PATH_MAX, sizeof(u64)));
 
+/*
+ * The filesystem said that the directory has no more. The next call returns
+ * without a buffer and without asking it again. vfs_llseek() clears this.
+ */
+static void getdents_set_eof(struct file *file)
+{
+	spin_lock(&file->f_lock);
+	file->f_mode |= FMODE_DIR_EOF;
+	spin_unlock(&file->f_lock);
+}
+
 /* What a call of the getdents family collects its entries in. */
 struct getdents_buf {
 	struct dir_context ctx;
@@ -313,9 +324,14 @@ static int do_getdents(unsigned int fd, void __user *dirent, unsigned int count,
 		.ctx.atomic = true,
 	};
 	int len, left, size, copied = 0, error;
+	bool eof = false;
 
 	if (fd_empty(f))
 		return -EBADF;
+
+	/* The last call found the end and nobody has moved since. */
+	if (fd_file(f)->f_mode & FMODE_DIR_EOF)
+		return IS_DEADDIR(file_inode(fd_file(f))) ? -ENOENT : 0;
 
 	left = min_t(unsigned int, count, INT_MAX);
 	size = min(left, GETDENTS_BUFSIZE);
@@ -329,8 +345,10 @@ static int do_getdents(unsigned int fd, void __user *dirent, unsigned int count,
 		buf.need = 0;
 		buf.error = 0;
 		buf.ctx.count = min(left, size);
+		buf.ctx.eof = false;
 
 		error = iterate_dir(fd_file(f), &buf.ctx);
+		eof = error >= 0 && buf.ctx.eof;
 		if (error >= 0)
 			error = buf.error;
 		len = buf.curr - kbuf;
@@ -350,6 +368,8 @@ static int do_getdents(unsigned int fd, void __user *dirent, unsigned int count,
 		if (signal_pending(current))
 			break;
 	}
+	if (eof)
+		getdents_set_eof(fd_file(f));
 	if (copied)
 		return copied;
 	return error;

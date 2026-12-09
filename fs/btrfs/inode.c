@@ -6375,6 +6375,7 @@ again:
 		ctx->pos = LLONG_MAX;
 	else
 		ctx->pos = INT_MAX;
+	ctx->eof = true;
 nopos:
 	ret = 0;
 err:

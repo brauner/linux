@@ -3598,6 +3598,7 @@ int proc_pid_readdir(struct file *file, struct dir_context *ctx)
 		}
 	}
 	ctx->pos = PID_MAX_LIMIT + TGID_OFFSET;
+	ctx->eof = true;
 	return 0;
 }
 

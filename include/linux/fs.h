@@ -122,7 +122,12 @@ typedef int (dio_iodone_t)(struct kiocb *iocb, loff_t offset,
 /* File supports atomic writes */
 #define FMODE_CAN_ATOMIC_WRITE	((__force fmode_t)(1 << 7))
 
-/* FMODE_* bit 8 */
+/*
+ * Directory: getdents found nothing past f_pos. Set by getdents and cleared
+ * by vfs_llseek(), both under f_pos_lock; f_lock keeps the other bits intact.
+ * Only getdents tests it: in-kernel users may move f_pos by other means.
+ */
+#define FMODE_DIR_EOF		((__force fmode_t)(1 << 8))
 
 /* 32bit hashes as llseek() offset (for directories) */
 #define FMODE_32BITHASH         ((__force fmode_t)(1 << 9))
@@ -1866,6 +1871,13 @@ struct dir_context {
 	int count;
 	/* @actor doesn't sleep or fault, it can be called with locks held */
 	bool atomic;
+	/*
+	 * Set by ->iterate_shared when it ran out of entries. getdents then
+	 * returns 0 without calling it again until the next seek, so entries
+	 * added in between are not seen. POSIX leaves those unspecified, and
+	 * many filesystems already ignored them after EOF.
+	 */
+	bool eof;
 };
 
 /*
