@@ -239,6 +239,7 @@ extern struct dentry *__d_lookup_rcu(const struct dentry *parent,
  * pipe.c
  */
 extern const struct file_operations pipefifo_fops;
+struct pipe_inode_info *alloc_private_pipe_info(void);
 
 /*
  * fs_pin.c
