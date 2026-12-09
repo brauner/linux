@@ -865,6 +865,7 @@ static int ovl_iterate_real(struct file *file, struct dir_context *ctx)
 
 	err = iterate_dir(od->realfile, &rdt.ctx);
 	ctx->pos = rdt.ctx.pos;
+	ctx->eof = rdt.ctx.eof;
 
 	return err;
 }
@@ -903,6 +904,7 @@ static int ovl_iterate_merged(struct file *file, struct dir_context *ctx)
 		od->cursor = p->l_node.next;
 		ctx->pos++;
 	}
+	ctx->eof = od->cursor == &od->cache->entries;
 	return 0;
 }
 
