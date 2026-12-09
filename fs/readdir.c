@@ -21,6 +21,11 @@
 #include <linux/unistd.h>
 #include <linux/compat.h>
 #include <linux/uaccess.h>
+#include <linux/cpuhotplug.h>
+#include <linux/init.h>
+#include <linux/kasan.h>
+#include <linux/kmsan-checks.h>
+#include <linux/percpu.h>
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
 
@@ -289,6 +294,68 @@ SYSCALL_DEFINE3(old_readdir, unsigned int, fd,
 static_assert(GETDENTS_BUFSIZE >=
 	      ALIGN(sizeof(struct linux_dirent64) + PATH_MAX, sizeof(u64)));
 
+/*
+ * A buffer per call would be an allocation per call, and with init_on_alloc
+ * all of it is cleared whatever the call needs of it. So every CPU keeps a
+ * spare one. A call takes the spare of the CPU it starts on and leaves its
+ * buffer with the CPU it ends on, if that one has none.
+ */
+static DEFINE_PER_CPU(void *, getdents_spare);
+
+static void *getdents_kbuf_get(void)
+{
+	void *kbuf = this_cpu_xchg(getdents_spare, NULL);
+
+	if (!kbuf)
+		return kmalloc(GETDENTS_BUFSIZE, GFP_KERNEL);
+	kasan_mempool_unpoison_object(kbuf, GETDENTS_BUFSIZE);
+	kmsan_poison_memory(kbuf, GETDENTS_BUFSIZE, GFP_KERNEL);
+	return kbuf;
+}
+
+static void getdents_kbuf_put(void *kbuf)
+{
+	if (kasan_mempool_poison_object(kbuf)) {
+		if (!this_cpu_cmpxchg(getdents_spare, NULL, kbuf))
+			return;
+		kasan_mempool_unpoison_object(kbuf, GETDENTS_BUFSIZE);
+	}
+	kfree(kbuf);
+}
+DEFINE_CLASS(getdents_kbuf, void *, if (_T) getdents_kbuf_put(_T),
+	     getdents_kbuf_get(), void)
+
+/* Copy what was collected to the caller. */
+static bool getdents_copy_out(void __user *to, void *kbuf, int len)
+{
+	bool copied = !copy_to_user(to, kbuf, len);
+
+	/* A spare is as clean as the allocator would have made it. */
+	if (want_init_on_alloc(GFP_KERNEL) || want_init_on_free())
+		memset(kbuf, 0, len);
+	return copied;
+}
+
+static int getdents_cpu_dead(unsigned int cpu)
+{
+	void *kbuf = per_cpu(getdents_spare, cpu);
+
+	if (kbuf) {
+		per_cpu(getdents_spare, cpu) = NULL;
+		kasan_mempool_unpoison_object(kbuf, GETDENTS_BUFSIZE);
+		kfree(kbuf);
+	}
+	return 0;
+}
+
+static int __init getdents_init(void)
+{
+	cpuhp_setup_state(CPUHP_BP_PREPARE_DYN, "fs/readdir:dead", NULL,
+			  getdents_cpu_dead);
+	return 0;
+}
+fs_initcall(getdents_init);
+
 /* What a call of the getdents family collects its entries in. */
 struct getdents_buf {
 	struct dir_context ctx;
@@ -307,28 +374,26 @@ static int do_getdents(unsigned int fd, void __user *dirent, unsigned int count,
 		       filldir_t actor, void (*set_off)(void *last, loff_t off))
 {
 	CLASS(fd_pos, f)(fd);
-	void *kbuf __free(kfree) = NULL;
 	struct getdents_buf buf = {
 		.ctx.actor = actor,
 		.ctx.atomic = true,
 	};
-	int len, left, size, copied = 0, error;
+	int len, left, copied = 0, error;
 
 	if (fd_empty(f))
 		return -EBADF;
 
-	left = min_t(unsigned int, count, INT_MAX);
-	size = min(left, GETDENTS_BUFSIZE);
-	kbuf = kmalloc(size, GFP_KERNEL);
+	CLASS(getdents_kbuf, kbuf)();
 	if (!kbuf)
 		return -ENOMEM;
 
+	left = min_t(unsigned int, count, INT_MAX);
 	for (;;) {
 		buf.curr = kbuf;
 		buf.prev = kbuf;
 		buf.need = 0;
 		buf.error = 0;
-		buf.ctx.count = min(left, size);
+		buf.ctx.count = min(left, GETDENTS_BUFSIZE);
 
 		error = iterate_dir(fd_file(f), &buf.ctx);
 		if (error >= 0)
@@ -339,7 +404,7 @@ static int do_getdents(unsigned int fd, void __user *dirent, unsigned int count,
 
 		set_off(buf.prev, buf.ctx.pos);
 		/* These entries are gone, don't report the ones before. */
-		if (copy_to_user(dirent + copied, kbuf, len))
+		if (!getdents_copy_out(dirent + copied, kbuf, len))
 			return -EFAULT;
 		copied += len;
 		left -= len;
@@ -403,6 +468,8 @@ static bool filldir(struct dir_context *ctx, const char *name, int namlen,
 		.d_reclen = reclen,
 	};
 	if (unlikely(!copy_dirent_name(dirent->d_name, name, namlen))) {
+		/* Never copied out, so wipe it here to keep a spare clean. */
+		memset(dirent, 0, reclen);
 		buf->error = -EIO;
 		return false;
 	}
@@ -464,6 +531,8 @@ static bool filldir64(struct dir_context *ctx, const char *name, int namlen,
 		.d_type = d_type,
 	};
 	if (unlikely(!copy_dirent_name(dirent->d_name, name, namlen))) {
+		/* Never copied out, so wipe it here to keep a spare clean. */
+		memset(dirent, 0, reclen);
 		buf->error = -EIO;
 		return false;
 	}
@@ -612,6 +681,8 @@ static bool compat_filldir(struct dir_context *ctx, const char *name, int namlen
 		.d_reclen = reclen,
 	};
 	if (unlikely(!copy_dirent_name(dirent->d_name, name, namlen))) {
+		/* Never copied out, so wipe it here to keep a spare clean. */
+		memset(dirent, 0, reclen);
 		buf->error = -EIO;
 		return false;
 	}
