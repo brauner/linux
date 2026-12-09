@@ -278,6 +278,9 @@ static inline bool pipe_readable(const struct pipe_inode_info *pipe)
  * pipe locked. The size of the pipe is their sum, see pipe_slots(). Whoever
  * reserves gives the slots back with pipe_unreserve() and calls
  * pipe_end_reserve() under the same lock hold, whatever happened meanwhile.
+ * A reservation leaves a slot for each task that sleeps for room, at most
+ * half of what is free, like a newcomer at an XFS log grant head
+ * (cf. xlog_grant_head_check()).
  */
 
 /* How many free slots does @pipe, which is locked, have? */
@@ -299,7 +302,12 @@ static unsigned int __pipe_reserve(struct pipe_inode_info *pipe, unsigned int nr
 /* Reserve up to @nr slots in @pipe, which is locked, see "Reservations". */
 unsigned int pipe_reserve(struct pipe_inode_info *pipe, unsigned int nr)
 {
-	return __pipe_reserve(pipe, min(nr, pipe_free_slots(pipe)));
+	unsigned int room = pipe_free_slots(pipe);
+	unsigned int sleepers = atomic_read(&pipe->room_waiters);
+
+	if (unlikely(sleepers))
+		room -= min(sleepers, room / 2);
+	return __pipe_reserve(pipe, min(nr, room));
 }
 
 /* Give back the @nr slots that pipe_reserve() returned. */
@@ -319,10 +327,11 @@ void pipe_unreserve(struct pipe_inode_info *pipe, unsigned int nr)
  * With a reservation room can appear without a reader taking something out
  * of a full pipe: when the reservation ends, or when a reader takes something
  * out of a pipe that is only full because the rest is reserved. Like for a
- * socket with SOCK_NOSPACE only those who were told that there is none hear
- * of it then. Whoever is refused room and doesn't sleep (-EAGAIN, a short
- * count for lack of room, poll()) calls pipe_set_nospace(), and
- * pipe_check_space() looks at the marks with the pipe locked and clears them.
+ * socket with SOCK_NOSPACE only those who wait for room and those who were
+ * told that there is none hear of it then. Tasks that sleep for room are
+ * counted in pipe->room_waiters. Whoever is refused room and doesn't sleep
+ * (-EAGAIN, a short count for lack of room, poll()) calls pipe_set_nospace().
+ * pipe_check_space() looks at both with the pipe locked and clears the marks.
  * poll() doesn't lock the pipe: it sets the marks and looks at the room
  * again, and pipe_check_space() looks at the marks after the room was made,
  * with a full barrier in between on both sides (cf. tcp_poll()).
@@ -353,7 +362,7 @@ static bool pipe_check_space(struct pipe_inode_info *pipe, bool *async)
 	nospace = READ_ONCE(pipe->room_nospace);
 	if (nospace)
 		WRITE_ONCE(pipe->room_nospace, false);
-	return nospace;
+	return nospace || atomic_read(&pipe->room_waiters);
 }
 
 /*
@@ -718,12 +727,14 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		 * after waiting we need to re-check whether the pipe
 		 * become empty while we dropped the lock.
 		 */
+		atomic_inc(&pipe->room_waiters);
 		mutex_unlock(&pipe->mutex);
 		if (was_empty)
 			wake_up_interruptible_sync_poll(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
 		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
 		wait_event_interruptible_exclusive(pipe->wr_wait, pipe_writable(pipe));
 		mutex_lock(&pipe->mutex);
+		atomic_dec(&pipe->room_waiters);
 		was_empty = pipe_is_empty(pipe);
 		wake_next_writer = true;
 		if (!READ_ONCE(pipe->readers)) {
@@ -1319,9 +1330,11 @@ void pipe_wait_readable(struct pipe_inode_info *pipe)
 
 void pipe_wait_writable(struct pipe_inode_info *pipe)
 {
+	atomic_inc(&pipe->room_waiters);
 	pipe_unlock(pipe);
 	wait_event_interruptible(pipe->wr_wait, pipe_writable(pipe));
 	pipe_lock(pipe);
+	atomic_dec(&pipe->room_waiters);
 }
 
 /*

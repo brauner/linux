@@ -1646,12 +1646,16 @@ static int ipipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
 
 /*
  * Make sure there's writeable room. Wait for room if we can, otherwise
- * return an appropriate error.
+ * return an appropriate error. The caller lets go of the lock of this pipe to
+ * take those of both. If we found the room with the lock held, we count as
+ * sleeping for room until then and @counted is set.
  */
-static int opipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
+static int opipe_prep(struct pipe_inode_info *pipe, unsigned int flags,
+		      bool *counted)
 {
 	int ret;
 
+	*counted = false;
 	/*
 	 * Check pipe occupancy without the inode lock first. This function
 	 * is speculative anyways, so missing one is ok.
@@ -1661,6 +1665,10 @@ static int opipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
 
 	pipe_lock(pipe);
 	ret = wait_for_space(pipe, flags);
+	if (!ret) {
+		atomic_inc(&pipe->room_waiters);
+		*counted = true;
+	}
 	pipe_unlock(pipe);
 	return ret;
 }
@@ -1676,7 +1684,7 @@ static int splice_pipe_to_pipe(struct pipe_inode_info *ipipe,
 	unsigned int i_head, o_head;
 	unsigned int i_tail, o_tail;
 	int ret = 0;
-	bool input_wakeup = false;
+	bool input_wakeup = false, counted;
 
 
 retry:
@@ -1684,7 +1692,7 @@ retry:
 	if (ret)
 		return ret;
 
-	ret = opipe_prep(opipe, flags);
+	ret = opipe_prep(opipe, flags, &counted);
 	if (ret)
 		return ret;
 
@@ -1694,6 +1702,8 @@ retry:
 	 * could deadlock (one doing tee from A -> B, the other from B -> A).
 	 */
 	pipe_double_lock(ipipe, opipe);
+	if (counted)
+		atomic_dec(&opipe->room_waiters);
 
 	i_tail = ipipe->tail;
 	o_head = opipe->head;
@@ -1806,6 +1816,7 @@ static ssize_t link_pipe(struct pipe_inode_info *ipipe,
 	struct pipe_buffer *ibuf, *obuf;
 	unsigned int i_head, o_head;
 	unsigned int i_tail, o_tail;
+	bool counted;
 	ssize_t ret = 0;
 
 retry:
@@ -1813,7 +1824,7 @@ retry:
 	if (ret)
 		return ret;
 
-	ret = opipe_prep(opipe, flags);
+	ret = opipe_prep(opipe, flags, &counted);
 	if (ret)
 		return ret;
 
@@ -1823,6 +1834,8 @@ retry:
 	 * could deadlock (one doing tee from A -> B, the other from B -> A).
 	 */
 	pipe_double_lock(ipipe, opipe);
+	if (counted)
+		atomic_dec(&opipe->room_waiters);
 
 	i_tail = ipipe->tail;
 	o_head = opipe->head;
