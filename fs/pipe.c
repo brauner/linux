@@ -114,16 +114,24 @@ void pipe_unlock(struct pipe_inode_info *pipe)
 }
 EXPORT_SYMBOL(pipe_unlock);
 
-void pipe_double_lock(struct pipe_inode_info *pipe1,
-		      struct pipe_inode_info *pipe2)
+int pipe_double_lock_killable(struct pipe_inode_info *pipe1,
+			      struct pipe_inode_info *pipe2)
 {
+	int ret;
+
 	BUG_ON(pipe1 == pipe2);
 
 	if (pipe1 > pipe2)
 		swap(pipe1, pipe2);
 
-	pipe_lock(pipe1);
-	pipe_lock(pipe2);
+	ret = pipe_lock_killable(pipe1);
+	if (ret)
+		return ret;
+
+	ret = pipe_lock_killable(pipe2);
+	if (ret)
+		pipe_unlock(pipe1);
+	return ret;
 }
 
 static struct page *anon_pipe_prealloc_pop(struct anon_pipe_prealloc *prealloc)

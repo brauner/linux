@@ -561,7 +561,9 @@ ssize_t splice_from_pipe(struct pipe_inode_info *pipe, struct file *out,
 		.u.file = out,
 	};
 
-	pipe_lock(pipe);
+	ret = pipe_lock_killable(pipe);
+	if (ret)
+		return ret;
 	ret = __splice_from_pipe(pipe, &sd, actor);
 	pipe_unlock(pipe);
 
@@ -603,7 +605,11 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 	if (unlikely(!array))
 		return -ENOMEM;
 
-	pipe_lock(pipe);
+	ret = pipe_lock_killable(pipe);
+	if (ret) {
+		kfree(array);
+		return ret;
+	}
 
 	splice_from_pipe_begin(&sd);
 	while (sd.total_len) {
@@ -729,7 +735,9 @@ ssize_t splice_to_socket(struct pipe_inode_info *pipe, struct file *out,
 	size_t spliced = 0;
 	bool need_wakeup = false;
 
-	pipe_lock(pipe);
+	ret = pipe_lock_killable(pipe);
+	if (ret)
+		return ret;
 
 	while (len > 0) {
 		unsigned int head, tail, bc = 0;
@@ -1363,7 +1371,9 @@ ssize_t splice_file_to_pipe(struct file *in, struct pipe_inode_info *opipe,
 	if (WARN_ON_ONCE(!pipe_is_empty(pipe)))
 		return -EINVAL;
 
-	pipe_lock(opipe);
+	ret = pipe_lock_killable(opipe);
+	if (ret)
+		return ret;
 	ret = wait_for_space(opipe, flags);
 	if (ret) {
 		pipe_unlock(opipe);
@@ -1637,7 +1647,9 @@ static ssize_t vmsplice_to_user(struct file *file, struct iov_iter *iter,
 	pipe_clear_nowait(file);
 
 	if (sd.total_len) {
-		pipe_lock(pipe);
+		ret = pipe_lock_killable(pipe);
+		if (ret)
+			return ret;
 		ret = __splice_from_pipe(pipe, &sd, pipe_to_user);
 		pipe_unlock(pipe);
 	}
@@ -1674,7 +1686,9 @@ static ssize_t vmsplice_to_pipe(struct file *file, struct iov_iter *iter,
 
 	pipe_clear_nowait(file);
 
-	pipe_lock(pipe);
+	ret = pipe_lock_killable(pipe);
+	if (ret)
+		return ret;
 	ret = wait_for_space(pipe, flags);
 	if (ret) {
 		pipe_unlock(pipe);
@@ -1801,8 +1815,9 @@ static int ipipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
 	if (!pipe_is_empty(pipe))
 		return 0;
 
-	ret = 0;
-	pipe_lock(pipe);
+	ret = pipe_lock_killable(pipe);
+	if (ret)
+		return ret;
 
 	while (pipe_is_empty(pipe)) {
 		if (signal_pending(current)) {
@@ -1841,7 +1856,9 @@ static int opipe_prep(struct pipe_inode_info *pipe, unsigned int flags,
 	if (!pipe_is_full(pipe))
 		return 0;
 
-	pipe_lock(pipe);
+	ret = pipe_lock_killable(pipe);
+	if (ret)
+		return ret;
 	ret = wait_for_space(pipe, flags);
 	if (!ret) {
 		atomic_inc(&pipe->room_waiters);
@@ -1879,9 +1896,11 @@ retry:
 	 * grabbing by pipe info address. Otherwise two different processes
 	 * could deadlock (one doing tee from A -> B, the other from B -> A).
 	 */
-	pipe_double_lock(ipipe, opipe);
+	ret = pipe_double_lock_killable(ipipe, opipe);
 	if (counted)
 		atomic_dec(&opipe->room_waiters);
+	if (ret)
+		return ret;
 
 	i_tail = ipipe->tail;
 	o_head = opipe->head;
@@ -2011,9 +2030,11 @@ retry:
 	 * grabbing by pipe info address. Otherwise two different processes
 	 * could deadlock (one doing tee from A -> B, the other from B -> A).
 	 */
-	pipe_double_lock(ipipe, opipe);
+	ret = pipe_double_lock_killable(ipipe, opipe);
 	if (counted)
 		atomic_dec(&opipe->room_waiters);
+	if (ret)
+		return ret;
 
 	i_tail = ipipe->tail;
 	o_head = opipe->head;

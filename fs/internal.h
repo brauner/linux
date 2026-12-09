@@ -240,6 +240,8 @@ extern struct dentry *__d_lookup_rcu(const struct dentry *parent,
  */
 extern const struct file_operations pipefifo_fops;
 struct pipe_inode_info *alloc_private_pipe_info(void);
+int __must_check pipe_double_lock_killable(struct pipe_inode_info *pipe1,
+					   struct pipe_inode_info *pipe2);
 unsigned int pipe_reserve(struct pipe_inode_info *pipe, unsigned int nr);
 void pipe_unreserve(struct pipe_inode_info *pipe, unsigned int nr);
 void pipe_end_reserve(struct pipe_inode_info *pipe);
