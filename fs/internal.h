@@ -246,6 +246,7 @@ unsigned int pipe_reserve(struct pipe_inode_info *pipe, unsigned int nr);
 void pipe_unreserve(struct pipe_inode_info *pipe, unsigned int nr);
 void pipe_end_reserve(struct pipe_inode_info *pipe);
 void pipe_set_nospace(struct pipe_inode_info *pipe);
+bool pipe_has_data(struct pipe_inode_info *pipe);
 
 /*
  * fs_pin.c

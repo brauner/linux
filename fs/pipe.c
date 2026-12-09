@@ -417,6 +417,12 @@ static bool pipe_read_made_room(struct pipe_inode_info *pipe)
 	return pipe_check_space(pipe, &async) || async;
 }
 
+/* Does @pipe have data that can be taken out? */
+bool pipe_has_data(struct pipe_inode_info *pipe)
+{
+	return !pipe_is_empty(pipe);
+}
+
 static inline unsigned int pipe_update_tail(struct pipe_inode_info *pipe,
 					    struct pipe_buffer *buf,
 					    unsigned int tail)
@@ -579,7 +585,7 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 		if (ret)
 			goto out_unlocked;
 	}
-	if (pipe_is_empty(pipe))
+	if (!pipe_has_data(pipe))
 		wake_next_reader = false;
 	/* Consumed buffers may have refilled the pool; trim it and unlock. */
 	anon_pipe_trim_and_unlock(pipe);

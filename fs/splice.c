@@ -446,8 +446,8 @@ static int splice_from_pipe_next(struct pipe_inode_info *pipe, struct splice_des
 		return -ERESTARTSYS;
 
 repeat:
-	while (pipe_is_empty(pipe)) {
-		if (!READ_ONCE(pipe->writers))
+	while (!pipe_has_data(pipe)) {
+		if (pipe_is_empty(pipe) && !READ_ONCE(pipe->writers))
 			return 0;
 
 		if (sd->num_spliced)
@@ -751,9 +751,9 @@ ssize_t splice_to_socket(struct pipe_inode_info *pipe, struct file *out,
 		if (signal_pending(current))
 			break;
 
-		while (pipe_is_empty(pipe)) {
+		while (!pipe_has_data(pipe)) {
 			ret = 0;
-			if (!READ_ONCE(pipe->writers))
+			if (pipe_is_empty(pipe) && !READ_ONCE(pipe->writers))
 				goto out;
 
 			if (spliced)
@@ -1812,19 +1812,19 @@ static int ipipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
 	 * Check the pipe occupancy without the inode lock first. This function
 	 * is speculative anyways, so missing one is ok.
 	 */
-	if (!pipe_is_empty(pipe))
+	if (pipe_has_data(pipe))
 		return 0;
 
 	ret = pipe_lock_killable(pipe);
 	if (ret)
 		return ret;
 
-	while (pipe_is_empty(pipe)) {
+	while (!pipe_has_data(pipe)) {
 		if (signal_pending(current)) {
 			ret = -ERESTARTSYS;
 			break;
 		}
-		if (!READ_ONCE(pipe->writers))
+		if (pipe_is_empty(pipe) && !READ_ONCE(pipe->writers))
 			break;
 		if (flags & SPLICE_F_NONBLOCK) {
 			ret = -EAGAIN;
