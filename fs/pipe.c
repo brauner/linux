@@ -1083,6 +1083,12 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	anon_pipe_prefill_and_lock(pipe, total_len);
 
 	/*
+	 * The buffers we add are only seen once @head is stored in the pipe.
+	 * That is done when we are through or have to wait for room.
+	 */
+	head = pipe->head;
+
+	/*
 	 * Readers are looked for now and after each wait for room. One that
 	 * goes away while we copy doesn't cut short a write there is room for.
 	 */
@@ -1101,7 +1107,6 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	 * page-aligns the rest of the writes for large writes
 	 * spanning multiple pages.
 	 */
-	head = pipe->head;
 	was_empty = pipe_empty(head, pipe->tail);
 	chars = total_len & (PAGE_SIZE-1);
 	if (chars && !was_empty) {
@@ -1127,7 +1132,6 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	}
 
 	for (;;) {
-		head = pipe->head;
 		if (!pipe_full(head, pipe->tail, pipe->max_usage)) {
 			struct page *page;
 			int copied;
@@ -1147,9 +1151,8 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 				break;
 			}
 
-			pipe->head = head + 1;
-			/* Insert it into the buffer array */
 			anon_pipe_buf_init(pipe_buf(pipe, head), filp, page, copied);
+			head++;
 			ret += copied;
 
 			if (!iov_iter_count(from))
@@ -1157,6 +1160,9 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 
 			continue;
 		}
+
+		/* What went in so far can be read while we wait. */
+		pipe->head = head;
 
 		/* Wait for buffer space to become available. */
 		if ((filp->f_flags & O_NONBLOCK) ||
@@ -1186,7 +1192,8 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		wait_event_interruptible_exclusive(pipe->wr_wait, pipe_writable(pipe));
 		mutex_lock(&pipe->mutex);
 		pipe->room_waiters--;
-		was_empty = pipe_is_empty(pipe);
+		head = pipe->head;
+		was_empty = pipe_empty(head, pipe->tail);
 		wake_next_writer = true;
 		if (!pipe->readers) {
 			if ((iocb->ki_flags & IOCB_NOSIGNAL) == 0)
@@ -1197,6 +1204,9 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		}
 	}
 out:
+	/* A merge needs no new head: keep the line of head and tail clean. */
+	if (head != pipe->head)
+		pipe->head = head;
 	if (pipe_is_full(pipe))
 		wake_next_writer = false;
 	anon_pipe_trim_and_unlock(pipe);
