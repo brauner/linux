@@ -157,7 +157,8 @@ struct pipe_buf_operations {
 
 	/*
 	 * When the contents of this pipe buffer has been completely
-	 * consumed by a reader, ->release() is called.
+	 * consumed by a reader, ->release() is called. It is called without
+	 * the pipe lock if it may sleep (@release_may_sleep).
 	 */
 	void (*release)(struct pipe_inode_info *, struct pipe_buffer *);
 
@@ -165,6 +166,8 @@ struct pipe_buf_operations {
 	 * Get a reference to the pipe buffer.
 	 */
 	bool (*get)(struct pipe_inode_info *, struct pipe_buffer *);
+
+	bool release_may_sleep;
 };
 
 /**
@@ -331,6 +334,17 @@ static inline void pipe_buf_release(struct pipe_inode_info *pipe,
 
 	buf->ops = NULL;
 	ops->release(pipe, buf);
+}
+
+/**
+ * pipe_buf_release_may_sleep - whether the ->release() of a buffer may sleep
+ * @buf:	the buffer
+ *
+ * Such a buffer is released without the pipe lock.
+ */
+static inline bool pipe_buf_release_may_sleep(const struct pipe_buffer *buf)
+{
+	return buf->ops->release_may_sleep;
 }
 
 /**

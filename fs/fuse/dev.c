@@ -1979,10 +1979,15 @@ out_free:
 	for (idx = 0; idx < nbuf; idx++) {
 		struct pipe_buffer *buf = &bufs[idx];
 
-		if (buf->ops)
+		if (buf->ops && !pipe_buf_release_may_sleep(buf))
 			pipe_buf_release(pipe, buf);
 	}
 	pipe_unlock(pipe);
+	/* What may sleep in ->release() goes once the pipe is unlocked. */
+	for (idx = 0; idx < nbuf; idx++) {
+		if (bufs[idx].ops)
+			pipe_buf_release(pipe, &bufs[idx]);
+	}
 out_unlocked:
 	kvfree(bufs);
 	return ret;

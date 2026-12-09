@@ -369,6 +369,33 @@ static noinline int splice_confirm_tail(struct pipe_inode_info *pipe,
 	return ret;
 }
 
+/*
+ * The buffer at the tail is used up and its ->release() may sleep: take it
+ * out and release it with the pipe lock dropped, the writers woken first for
+ * the room. That pays what the caller owes them. It looks at the pipe again.
+ */
+static noinline void splice_release_tail(struct pipe_inode_info *pipe)
+{
+	struct pipe_buffer *tbuf = pipe_buf(pipe, pipe->tail);
+	/* A copy: the ring may be resized meanwhile. */
+	struct pipe_buffer buf = *tbuf;
+	bool eof;
+
+	tbuf->ops = NULL;
+	pipe->tail++;
+	/* Empty without writers is EOF: readers don't wait for the release. */
+	eof = pipe->files && pipe_is_empty(pipe) && !pipe->writers;
+	pipe_unlock(pipe);
+	if (pipe->files)
+		wakeup_pipe_writers(pipe);
+	if (eof) {
+		wake_up_all(&pipe->rd_wait);
+		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
+	}
+	pipe_buf_release(pipe, &buf);
+	pipe_lock(pipe);
+}
+
 /**
  * splice_from_pipe_feed - feed available data from a pipe to a file
  * @pipe:	pipe to splice from
@@ -427,11 +454,19 @@ static int splice_from_pipe_feed(struct pipe_inode_info *pipe, struct splice_des
 		sd->total_len -= ret;
 
 		if (!buf->len) {
-			pipe_buf_release(pipe, buf);
-			tail++;
-			pipe->tail = tail;
-			if (pipe->files)
-				sd->need_wakeup = true;
+			if (unlikely(pipe_buf_release_may_sleep(buf))) {
+				splice_release_tail(pipe);
+				sd->need_wakeup = false;
+				/* Someone may have claimed the tail meanwhile. */
+				if (sd->total_len)
+					return 1;
+			} else {
+				pipe_buf_release(pipe, buf);
+				tail++;
+				pipe->tail = tail;
+				if (pipe->files)
+					sd->need_wakeup = true;
+			}
 		}
 
 		if (!sd->total_len)
@@ -442,12 +477,18 @@ static int splice_from_pipe_feed(struct pipe_inode_info *pipe, struct splice_des
 }
 
 /* We know we have a pipe buffer, but maybe it's empty? */
-static inline bool eat_empty_buffer(struct pipe_inode_info *pipe)
+static inline bool eat_empty_buffer(struct pipe_inode_info *pipe,
+				    struct splice_desc *sd)
 {
 	unsigned int tail = pipe->tail;
 	struct pipe_buffer *buf = pipe_buf(pipe, tail);
 
 	if (unlikely(!buf->len)) {
+		if (unlikely(pipe_buf_release_may_sleep(buf))) {
+			splice_release_tail(pipe);
+			sd->need_wakeup = false;
+			return true;
+		}
 		pipe_buf_release(pipe, buf);
 		pipe->tail = tail+1;
 		return true;
@@ -497,7 +538,7 @@ repeat:
 		pipe_wait_readable(pipe);
 	}
 
-	if (eat_empty_buffer(pipe))
+	if (eat_empty_buffer(pipe, sd))
 		goto repeat;
 
 	/*
@@ -738,6 +779,12 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 			if (ret >= buf->len) {
 				ret -= buf->len;
 				buf->len = 0;
+				if (unlikely(pipe_buf_release_may_sleep(buf))) {
+					splice_release_tail(pipe);
+					sd.need_wakeup = false;
+					tail = pipe->tail;
+					continue;
+				}
 				pipe_buf_release(pipe, buf);
 				tail++;
 				pipe->tail = tail;
@@ -907,6 +954,13 @@ ssize_t splice_to_socket(struct pipe_inode_info *pipe, struct file *out,
 			ret -= seg;
 
 			if (!buf->len) {
+				if (unlikely(pipe_buf_release_may_sleep(buf))) {
+					pipe->tail = tail;
+					splice_release_tail(pipe);
+					need_wakeup = false;
+					tail = pipe->tail;
+					continue;
+				}
 				pipe_buf_release(pipe, buf);
 				tail++;
 			}
@@ -1711,8 +1765,19 @@ static size_t vmsplice_link_pages(struct pipe_inode_info *pipe,
 	return total;
 }
 
-static bool pipe_feed_user_consume(struct pipe_inode_info *pipe,
-				   struct splice_desc *sd, size_t len)
+/* pipe_feed_user_consume() for a buffer whose ->release() may sleep. */
+static noinline bool pipe_feed_user_release(struct pipe_inode_info *pipe,
+					    struct splice_desc *sd)
+{
+	splice_release_tail(pipe);
+	sd->need_wakeup = false;
+	/* Someone else may have taken the rest meanwhile. */
+	sd->end = pipe_end(pipe, sd->end);
+	return true;
+}
+
+static inline bool pipe_feed_user_consume(struct pipe_inode_info *pipe,
+					  struct splice_desc *sd, size_t len)
 {
 	struct pipe_buffer *buf = pipe_buf(pipe, pipe->tail);
 
@@ -1725,6 +1790,8 @@ static bool pipe_feed_user_consume(struct pipe_inode_info *pipe,
 
 	if (buf->len)
 		return false;
+	if (unlikely(pipe_release_may_sleep(buf)))
+		return pipe_feed_user_release(pipe, sd);
 	pipe_buf_release(pipe, buf);
 	pipe->tail++;
 	if (pipe->files)
@@ -1773,8 +1840,11 @@ static int pipe_feed_user(struct pipe_inode_info *pipe, struct splice_desc *sd)
 {
 	bool unlocked = false;
 
-	/* Up to where the pipe ended when the splice started to take. */
-	while (!pipe_empty(sd->end, pipe->tail)) {
+	/*
+	 * Up to where the pipe ended when the splice started to take. A
+	 * release may drop the lock: someone may claim the tail meanwhile.
+	 */
+	while (!pipe_empty(sd->end, pipe->tail) && !pipe_claimed(pipe)) {
 		struct pipe_buffer *buf = pipe_buf(pipe, pipe->tail);
 		size_t len = min_t(size_t, buf->len, sd->total_len);
 		size_t copied = 0;

@@ -57,4 +57,13 @@ unsigned int pipe_copy_claimed(struct pipe_inode_info *pipe,
 			       struct iov_iter *to, int *error);
 void pipe_wake_writers(struct pipe_inode_info *pipe);
 
+extern const struct pipe_buf_operations anon_pipe_buf_ops;
+
+/* pipe_buf_release_may_sleep(): buffers of write() never sleep there. */
+static inline bool pipe_release_may_sleep(const struct pipe_buffer *buf)
+{
+	return buf->ops != &anon_pipe_buf_ops &&
+	       pipe_buf_release_may_sleep(buf);
+}
+
 #endif /* _FS_PIPE_H */

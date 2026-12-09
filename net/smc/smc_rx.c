@@ -144,6 +144,8 @@ static bool smc_rx_pipe_buf_get(struct pipe_inode_info *pipe,
 static const struct pipe_buf_operations smc_pipe_ops = {
 	.release = smc_rx_pipe_buf_release,
 	.get	 = smc_rx_pipe_buf_get,
+	/* lock_sock() */
+	.release_may_sleep = true,
 };
 
 static void smc_rx_spd_release(struct splice_pipe_desc *spd,

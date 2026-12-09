@@ -354,7 +354,7 @@ void generic_pipe_buf_release(struct pipe_inode_info *pipe,
 }
 EXPORT_SYMBOL(generic_pipe_buf_release);
 
-static const struct pipe_buf_operations anon_pipe_buf_ops = {
+const struct pipe_buf_operations anon_pipe_buf_ops = {
 	.release	= anon_pipe_buf_release,
 	.get		= generic_pipe_buf_get,
 };
@@ -802,6 +802,37 @@ static inline unsigned int pipe_update_tail(struct pipe_inode_info *pipe,
 	return tail;
 }
 
+/*
+ * The buffer at the tail is used up and its ->release() may sleep: take it
+ * out and release it with the pipe lock dropped. As after a fault, the read
+ * takes no more than what is in the pipe now.
+ */
+static noinline unsigned int anon_pipe_release_tail(struct pipe_read_state *rd)
+{
+	struct pipe_inode_info *pipe = rd->pipe;
+	struct pipe_buffer *tbuf = pipe_buf(pipe, pipe->tail);
+	/* A copy: the ring may be resized meanwhile. */
+	struct pipe_buffer buf = *tbuf;
+	bool was_full = pipe_is_full(pipe);
+	bool eof;
+
+	tbuf->ops = NULL;
+	pipe->tail++;
+	/* Empty without writers is EOF: readers don't wait for the release. */
+	eof = pipe_is_empty(pipe) && !pipe->writers;
+	if (was_full && pipe_read_made_room(pipe))
+		rd->wake_writer = true;
+	pipe_read_set_end(rd);
+	pipe_read_unlock(rd);
+	if (eof) {
+		wake_up_all(&pipe->rd_wait);
+		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
+	}
+	pipe_buf_release(pipe, &buf);
+	pipe_lock(pipe);
+	return pipe->tail;
+}
+
 static __always_inline unsigned int
 anon_pipe_consume(struct pipe_read_state *rd, struct pipe_buffer *buf,
 		  unsigned int head, unsigned int tail, size_t chars)
@@ -818,8 +849,11 @@ anon_pipe_consume(struct pipe_read_state *rd, struct pipe_buffer *buf,
 	}
 
 	if (!buf->len) {
-		bool was_full = pipe_full(head, tail, pipe->max_usage);
+		bool was_full;
 
+		if (unlikely(pipe_release_may_sleep(buf)))
+			return anon_pipe_release_tail(rd);
+		was_full = pipe_full(head, tail, pipe->max_usage);
 		tail = pipe_update_tail(pipe, buf, tail);
 		if (was_full && pipe_read_made_room(pipe))
 			rd->wake_writer = true;
@@ -851,11 +885,12 @@ static noinline int anon_pipe_read_unlocked(struct pipe_read_state *rd)
 	pipe_lock(pipe);
 
 	/* Writers may have added to what may be a new ring. */
-	head = smp_load_acquire(&pipe->head);
 	tail = pipe->tail;
 	for (i = 0; i < copied; i++) {
 		unsigned int old_tail = tail;
 
+		/* A release may drop the lock: the head is looked at each time. */
+		head = smp_load_acquire(&pipe->head);
 		tail = anon_pipe_consume(rd, pipe_buf(pipe, tail), head, tail,
 					 bufs[i].len);
 		/* Only the last buffer of a batch can have data left. */
@@ -1009,7 +1044,8 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 				continue;
 		}
 
-		if (!pipe->claimed && !pipe->writers)
+		/* An empty pipe has no claimed buffers: EOF without writers. */
+		if (pipe_is_empty(pipe) && !pipe->writers)
 			break;
 		if (rd.ret)
 			break;
@@ -1019,7 +1055,7 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 			break;
 		}
 		/* In line for a claimed tail. A signal restarts the read. */
-		if (pipe->claimed) {
+		if (pipe->claimed && !pipe_is_empty(pipe)) {
 			rd.ret = pipe_wait_unclaimed(pipe, false);
 			if (rd.ret)
 				return rd.ret;
@@ -1569,8 +1605,12 @@ pipe_poll(struct file *filp, poll_table *wait)
 	idx.head_tail = READ_ONCE(pipe->head_tail);
 
 	mask = 0;
-	/* A claimed tail is neither data nor EOF yet. We're on rd_wait now. */
-	if ((filp->f_mode & FMODE_READ) && !pipe_claimed(pipe)) {
+	/*
+	 * A claimed tail is neither data nor EOF yet. We're on rd_wait now. An
+	 * empty pipe has no claimed buffers.
+	 */
+	if ((filp->f_mode & FMODE_READ) &&
+	    (pipe_empty(idx.head, idx.tail) || !pipe_claimed(pipe))) {
 		if (!pipe_empty(idx.head, idx.tail))
 			mask |= EPOLLIN | EPOLLRDNORM;
 		if (!READ_ONCE(pipe->writers) &&
@@ -2393,6 +2433,8 @@ static int pipe_shrink_wait(struct pipe_inode_info *pipe, unsigned int arg,
 		usage = pipe_buf_usage(pipe);
 		/* A tail that is kept for someone has no buffers of its own. */
 		claimed = pipe->claimed == PIPE_CLAIM_HANDOFF ? 0 : pipe->claimed;
+		/* A claim still counts what a release took out meanwhile. */
+		claimed = min(claimed, usage);
 		/* It fits as it is or it wouldn't fit without them either. */
 		if (nr_slots >= usage + pipe->reserved ||
 		    nr_slots < usage - claimed)
