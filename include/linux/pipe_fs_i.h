@@ -69,9 +69,10 @@ union pipe_index {
  * and trimmed down to PIPE_PREALLOC_KEEP after a write completes.
  */
 struct anon_pipe_prealloc {
-	struct page *pages[PIPE_PREALLOC_MAX];
-
+	/* Before @pages so it doesn't share a cacheline with pipe->bufs. */
 	unsigned int __data_racy count;
+
+	struct page *pages[PIPE_PREALLOC_MAX];
 };
 
 /**
@@ -91,6 +92,8 @@ struct anon_pipe_prealloc {
  *	@files: number of struct file referring this pipe (protected by ->i_lock)
  *	@reserved: number of free slots that are reserved
  *	@reserve_waiters: a resize waits for a reservation to be given back
+ *	@room_nospace: someone was told that there is no room
+ *	@room_async: the same, and the write end wants SIGIO
  *	@wake_pending: wakeups to perform when the pipe is unlocked
  *	@r_counter: reader counter
  *	@w_counter: writer counter
@@ -118,6 +121,8 @@ struct pipe_inode_info {
 	unsigned int w_counter;
 	bool pseudo_edgetrigger;
 	bool reserve_waiters;
+	bool room_nospace;
+	bool room_async;
 	u8 wake_pending;
 #ifdef CONFIG_WATCH_QUEUE
 	bool note_loss;
