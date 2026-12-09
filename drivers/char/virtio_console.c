@@ -944,13 +944,18 @@ static ssize_t port_fops_splice_write(struct pipe_inode_info *pipe,
 	if (is_rproc_serial(port->out_vq->vdev))
 		return -EINVAL;
 
+	/* Speculative, rechecked with the pipe locked. */
+	if (pipe_is_empty(pipe))
+		return 0;
+
+	/* The host may never make room. Don't wait for it with the pipe locked. */
+	ret = wait_port_writable(port, filp->f_flags & O_NONBLOCK);
+	if (ret < 0)
+		return ret;
+
 	pipe_lock(pipe);
 	ret = 0;
 	if (pipe_is_empty(pipe))
-		goto error_out;
-
-	ret = wait_port_writable(port, filp->f_flags & O_NONBLOCK);
-	if (ret < 0)
 		goto error_out;
 
 	occupancy = pipe_buf_usage(pipe);
