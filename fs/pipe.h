@@ -4,6 +4,9 @@
 
 #include <linux/pipe_fs_i.h>
 
+struct bio_vec;
+struct iov_iter;
+
 struct pipe_inode_info *alloc_private_pipe_info(void);
 void pipe_double_lock(struct pipe_inode_info *, struct pipe_inode_info *);
 void pipe_double_unlock(struct pipe_inode_info *, struct pipe_inode_info *);
@@ -48,5 +51,10 @@ void pipe_claim(struct pipe_inode_info *pipe, unsigned int nr);
 void pipe_unclaim(struct pipe_inode_info *pipe);
 int __must_check pipe_double_wait_unclaimed(struct pipe_inode_info *ipipe,
 					    struct pipe_inode_info *opipe);
+unsigned int pipe_claim_tail(struct pipe_inode_info *pipe, size_t total,
+			     unsigned int head, struct bio_vec *bvec);
+unsigned int pipe_copy_claimed(const struct bio_vec *bvec, unsigned int nr,
+			       struct iov_iter *to);
+void pipe_wake_writers(struct pipe_inode_info *pipe);
 
 #endif /* _FS_PIPE_H */
