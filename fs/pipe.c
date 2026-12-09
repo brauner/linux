@@ -499,6 +499,10 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 
 	anon_pipe_prefill_and_lock(pipe, total_len);
 
+	/*
+	 * Readers are looked for now and after each wait for room. One that
+	 * goes away while we copy doesn't cut short a write there is room for.
+	 */
 	if (!pipe->readers) {
 		if ((iocb->ki_flags & IOCB_NOSIGNAL) == 0)
 			send_sig(SIGPIPE, current, 0);
@@ -540,14 +544,6 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	}
 
 	for (;;) {
-		if (!pipe->readers) {
-			if ((iocb->ki_flags & IOCB_NOSIGNAL) == 0)
-				send_sig(SIGPIPE, current, 0);
-			if (!ret)
-				ret = -EPIPE;
-			break;
-		}
-
 		head = pipe->head;
 		if (!pipe_full(head, pipe->tail, pipe->max_usage)) {
 			struct pipe_buffer *buf;
@@ -616,6 +612,13 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		mutex_lock(&pipe->mutex);
 		was_empty = pipe_is_empty(pipe);
 		wake_next_writer = true;
+		if (!pipe->readers) {
+			if ((iocb->ki_flags & IOCB_NOSIGNAL) == 0)
+				send_sig(SIGPIPE, current, 0);
+			if (!ret)
+				ret = -EPIPE;
+			break;
+		}
 	}
 out:
 	if (pipe_is_full(pipe))
