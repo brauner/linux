@@ -471,6 +471,15 @@ repeat:
 	if (eat_empty_buffer(pipe))
 		goto repeat;
 
+	/*
+	 * A splice takes no more than what the pipe held when it started to
+	 * take, as with the pipe locked for all of it: it ends at that head.
+	 */
+	if (!sd->num_spliced)
+		sd->end = pipe->head;
+	else if (pipe_empty(pipe_end(pipe, sd->end), pipe->tail))
+		return 0;
+
 	return 1;
 }
 
@@ -628,7 +637,7 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 			}
 		}
 
-		head = pipe->head;
+		head = sd.end;
 		tail = pipe->tail;
 
 		/* build the vector */
@@ -658,10 +667,22 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 		iov_iter_bvec(&from, ITER_SOURCE, array, n, sd.total_len - left);
 		init_sync_kiocb(&kiocb, out);
 		kiocb.ki_pos = sd.pos;
+
+		/* The write can take its time, don't keep the pipe locked for it. */
+		pipe_claim(pipe, tail - pipe->tail);
+		pipe_unlock(pipe);
+		if (sd.need_wakeup) {
+			wakeup_pipe_writers(pipe);
+			sd.need_wakeup = false;
+		}
 		ret = out->f_op->write_iter(&kiocb, &from);
+		pipe_lock(pipe);
+
 		sd.pos = kiocb.ki_pos;
-		if (ret <= 0)
+		if (ret <= 0) {
+			pipe_unclaim(pipe);
 			break;
+		}
 		if (unlikely(ret > sd.total_len - left)) {
 			WARN_ONCE(1,
 				  "Splice Exceeded! ret=%zd tot=%zu left=%zu\n",
@@ -691,6 +712,7 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 				ret = 0;
 			}
 		}
+		pipe_unclaim(pipe);
 	}
 done:
 	kfree(array);

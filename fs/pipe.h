@@ -26,6 +26,24 @@ static inline bool pipe_has_data(struct pipe_inode_info *pipe)
 	return !pipe_is_empty_lockless(pipe) && !pipe_claimed(pipe);
 }
 
+/*
+ * A consumer that lets go of the lock of @pipe takes no more than what the
+ * pipe held when it started to take. It remembers the head of that point as
+ * @end and ends there. Head and tail only count up, so that still is the same
+ * place later. Returns it for @pipe, which is locked, or the tail if someone
+ * else took what was left while the pipe wasn't locked.
+ */
+static inline unsigned int pipe_end(const struct pipe_inode_info *pipe,
+				    unsigned int end)
+{
+	/* READ_ONCE(): a watch queue adds to its pipe without the pipe lock. */
+	unsigned int head = READ_ONCE(pipe->head), tail = pipe->tail;
+
+	if (pipe_occupancy(end, tail) > pipe_occupancy(head, tail))
+		return tail;
+	return end;
+}
+
 void pipe_claim(struct pipe_inode_info *pipe, unsigned int nr);
 void pipe_unclaim(struct pipe_inode_info *pipe);
 int __must_check pipe_double_wait_unclaimed(struct pipe_inode_info *ipipe,
