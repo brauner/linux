@@ -276,8 +276,8 @@ static inline bool pipe_readable(const struct pipe_inode_info *pipe)
  * at, so to everyone else they are in use. Whatever the fill comes back with
  * fits. pipe->reserved and pipe->max_usage change together and only with the
  * pipe locked. The size of the pipe is their sum, see pipe_slots(). Whoever
- * reserves gives the slots back with pipe_unreserve(), whatever happened
- * meanwhile.
+ * reserves gives the slots back with pipe_unreserve() and calls
+ * pipe_end_reserve() under the same lock hold, whatever happened meanwhile.
  */
 
 /* How many free slots does @pipe, which is locked, have? */
@@ -311,6 +311,78 @@ void pipe_unreserve(struct pipe_inode_info *pipe, unsigned int nr)
 		WRITE_ONCE(pipe->reserve_waiters, false);
 		wake_up_all(&pipe->wr_wait);
 	}
+}
+
+/*
+ * Who is told about room
+ *
+ * With a reservation room can appear without a reader taking something out
+ * of a full pipe: when the reservation ends, or when a reader takes something
+ * out of a pipe that is only full because the rest is reserved. Like for a
+ * socket with SOCK_NOSPACE only those who were told that there is none hear
+ * of it then. Whoever is refused room and doesn't sleep (-EAGAIN, a short
+ * count for lack of room, poll()) calls pipe_set_nospace(), and
+ * pipe_check_space() looks at the marks with the pipe locked and clears them.
+ * poll() doesn't lock the pipe: it sets the marks and looks at the room
+ * again, and pipe_check_space() looks at the marks after the room was made,
+ * with a full barrier in between on both sides (cf. tcp_poll()).
+ */
+
+/* Someone was refused room in @pipe and doesn't sleep for it. */
+void pipe_set_nospace(struct pipe_inode_info *pipe)
+{
+	WRITE_ONCE(pipe->room_nospace, true);
+	if (READ_ONCE(pipe->fasync_writers))
+		WRITE_ONCE(pipe->room_async, true);
+}
+
+/*
+ * Room has appeared in @pipe, which is locked, next to a reservation: clear
+ * the marks and say whether pipe->wr_wait has to be woken up and, in @async,
+ * whether SIGIO is owed.
+ */
+static bool pipe_check_space(struct pipe_inode_info *pipe, bool *async)
+{
+	bool nospace;
+
+	/* Pairs with the smp_mb() in pipe_poll_room(). */
+	smp_mb();
+	*async = READ_ONCE(pipe->room_async);
+	if (unlikely(*async))
+		WRITE_ONCE(pipe->room_async, false);
+	nospace = READ_ONCE(pipe->room_nospace);
+	if (nospace)
+		WRITE_ONCE(pipe->room_nospace, false);
+	return nospace;
+}
+
+/*
+ * The owner of a reservation has given it back and has put in what it read:
+ * tell those who were kept out if @pipe, which is locked, has room now.
+ */
+void pipe_end_reserve(struct pipe_inode_info *pipe)
+{
+	bool async;
+
+	if (pipe_is_full(pipe))
+		return;
+	if (pipe_check_space(pipe, &async))
+		wake_up_interruptible_poll(&pipe->wr_wait, EPOLLOUT | EPOLLWRNORM);
+	if (async)
+		kill_fasync(&pipe->fasync_writers, SIGIO, POLL_OUT);
+}
+
+/*
+ * A reader has taken a buffer out of @pipe, which is locked and was full: do
+ * the writers have to hear of it? A read sends SIGIO to them anyway.
+ */
+static bool pipe_read_made_room(struct pipe_inode_info *pipe)
+{
+	bool async;
+
+	if (likely(!pipe->reserved))
+		return true;
+	return pipe_check_space(pipe, &async) || async;
 }
 
 static inline unsigned int pipe_update_tail(struct pipe_inode_info *pipe,
@@ -435,8 +507,11 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 			}
 
 			if (!buf->len) {
-				wake_writer |= pipe_full(head, tail, pipe->max_usage);
+				bool was_full = pipe_full(head, tail, pipe->max_usage);
+
 				tail = pipe_update_tail(pipe, buf, tail);
+				if (was_full && pipe_read_made_room(pipe))
+					wake_writer = true;
 			}
 			total_len -= chars;
 			if (!total_len)
@@ -626,6 +701,7 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		/* Wait for buffer space to become available. */
 		if ((filp->f_flags & O_NONBLOCK) ||
 		    (iocb->ki_flags & IOCB_NOWAIT)) {
+			pipe_set_nospace(pipe);
 			if (!ret)
 				ret = -EAGAIN;
 			break;
@@ -737,6 +813,25 @@ static long pipe_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	}
 }
 
+/*
+ * Does @pipe have room, for poll()? If not, leave the marks and look again,
+ * see "Who is told about room". We are on pipe->wr_wait by now.
+ */
+static bool pipe_poll_room(struct pipe_inode_info *pipe, union pipe_index idx,
+			   poll_table *wait)
+{
+	if (!pipe_full(idx.head, idx.tail, READ_ONCE(pipe->max_usage)))
+		return true;
+	if (!(poll_requested_events(wait) & (EPOLLOUT | EPOLLWRNORM)))
+		return false;
+
+	pipe_set_nospace(pipe);
+	/* Race breaker. Pairs with the smp_mb() in pipe_check_space(). */
+	smp_mb();
+	idx.head_tail = READ_ONCE(pipe->head_tail);
+	return !pipe_full(idx.head, idx.tail, READ_ONCE(pipe->max_usage));
+}
+
 static __poll_t
 pipe_poll(struct file *filp, poll_table *wait)
 {
@@ -783,7 +878,7 @@ pipe_poll(struct file *filp, poll_table *wait)
 	}
 
 	if (filp->f_mode & FMODE_WRITE) {
-		if (!pipe_full(idx.head, idx.tail, pipe->max_usage))
+		if (pipe_poll_room(pipe, idx, wait))
 			mask |= EPOLLOUT | EPOLLWRNORM;
 		/*
 		 * Most Unices do not set EPOLLERR for FIFOs but on Linux they
@@ -1591,8 +1686,9 @@ struct pipe_inode_info *get_pipe_info(struct file *file, bool for_splice)
 
 /*
  * If reserved slots are all that keeps the ring from shrinking to @arg bytes,
- * wait for them to go. With @nonblock the resize fails with -EBUSY instead.
- * Returns an error without the pipe lock if a signal ends the wait.
+ * wait for them to go. With @nonblock the resize fails with -EBUSY instead,
+ * and the caller is told when they are given back. Returns an error without
+ * the pipe lock if a signal ends the wait.
  */
 static int pipe_shrink_wait(struct pipe_inode_info *pipe, unsigned int arg,
 			    bool nonblock)
@@ -1601,8 +1697,14 @@ static int pipe_shrink_wait(struct pipe_inode_info *pipe, unsigned int arg,
 	unsigned int usage;
 	int ret;
 
-	if (!nr_slots || pipe_has_watch_queue(pipe) || nonblock)
+	if (!nr_slots || pipe_has_watch_queue(pipe))
 		return 0;
+	if (nonblock) {
+		if (pipe->reserved &&
+		    nr_slots < pipe_buf_usage(pipe) + pipe->reserved)
+			pipe_set_nospace(pipe);
+		return 0;
+	}
 
 	for (;;) {
 		usage = pipe_buf_usage(pipe);

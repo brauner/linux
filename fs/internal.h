@@ -242,6 +242,8 @@ extern const struct file_operations pipefifo_fops;
 struct pipe_inode_info *alloc_private_pipe_info(void);
 unsigned int pipe_reserve(struct pipe_inode_info *pipe, unsigned int nr);
 void pipe_unreserve(struct pipe_inode_info *pipe, unsigned int nr);
+void pipe_end_reserve(struct pipe_inode_info *pipe);
+void pipe_set_nospace(struct pipe_inode_info *pipe);
 
 /*
  * fs_pin.c
