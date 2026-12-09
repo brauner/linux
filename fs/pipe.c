@@ -92,6 +92,21 @@ void pipe_lock(struct pipe_inode_info *pipe)
 }
 EXPORT_SYMBOL(pipe_lock);
 
+/* -ERESTARTSYS like the other waits of a pipe, not -EINTR. */
+static inline int __pipe_lock_killable(struct pipe_inode_info *pipe)
+{
+	return mutex_lock_killable(&pipe->mutex) ? -ERESTARTSYS : 0;
+}
+
+/* Like pipe_lock() but gives up with -ERESTARTSYS if the task is being killed. */
+int pipe_lock_killable(struct pipe_inode_info *pipe)
+{
+	if (pipe->files)
+		return __pipe_lock_killable(pipe);
+	return 0;
+}
+EXPORT_SYMBOL(pipe_lock_killable);
+
 void pipe_unlock(struct pipe_inode_info *pipe)
 {
 	if (pipe->files)
@@ -136,12 +151,13 @@ static bool anon_pipe_prealloc_push(struct anon_pipe_prealloc *prealloc,
  * The shortfall is allocated outside the lock; the push and the caller's write
  * then run under a single lock acquisition, avoiding a separate prefill
  * lock/unlock cycle. anon_pipe_get_page() drains the pool instead of allocating
- * under the lock.
+ * under the lock. Fails without the lock if the task gets killed waiting for it.
  */
-static void anon_pipe_prefill_and_lock(struct pipe_inode_info *pipe, size_t total_len)
+static int anon_pipe_prefill_and_lock(struct pipe_inode_info *pipe, size_t total_len)
 {
 	struct page *pages[PIPE_PREALLOC_MAX];
 	unsigned int want, have, need, n = 0;
+	int ret;
 
 	want = min_t(unsigned int, DIV_ROUND_UP(total_len, PAGE_SIZE),
 		     PIPE_PREALLOC_MAX);
@@ -149,10 +165,8 @@ static void anon_pipe_prefill_and_lock(struct pipe_inode_info *pipe, size_t tota
 	have = min_t(unsigned int, READ_ONCE(pipe->prealloc.count), want);
 	need = want - have;
 
-	if (!need) {
-		mutex_lock(&pipe->mutex);
-		return;
-	}
+	if (!need)
+		return __pipe_lock_killable(pipe);
 
 	while (n < need) {
 		struct page *page = alloc_page(GFP_HIGHUSER | __GFP_ACCOUNT);
@@ -162,16 +176,17 @@ static void anon_pipe_prefill_and_lock(struct pipe_inode_info *pipe, size_t tota
 		pages[n++] = page;
 	}
 
-	mutex_lock(&pipe->mutex);
-	while (n && anon_pipe_prealloc_push(&pipe->prealloc, pages[n - 1]))
+	ret = __pipe_lock_killable(pipe);
+	while (!ret && n && anon_pipe_prealloc_push(&pipe->prealloc, pages[n - 1]))
 		n--;
 
 	/*
 	 * Just flush any extra page that got affected by the TOCTOU
-	 * effect
+	 * effect, or all of them if we didn't get the lock
 	 */
 	while (n)
 		put_page(pages[--n]);
+	return ret;
 }
 
 /*
@@ -437,8 +452,9 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 	if (unlikely(total_len == 0))
 		return 0;
 
-	ret = 0;
-	mutex_lock(&pipe->mutex);
+	ret = __pipe_lock_killable(pipe);
+	if (ret)
+		return ret;
 
 	/*
 	 * We only wake up writers if the pipe was full when we started reading
@@ -551,13 +567,16 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 			return -ERESTARTSYS;
 
 		wake_next_reader = true;
-		mutex_lock(&pipe->mutex);
+		ret = __pipe_lock_killable(pipe);
+		if (ret)
+			goto out_unlocked;
 	}
 	if (pipe_is_empty(pipe))
 		wake_next_reader = false;
 	/* Consumed buffers may have refilled the pool; trim it and unlock. */
 	anon_pipe_trim_and_unlock(pipe);
 
+out_unlocked:
 	if (wake_writer)
 		wake_up_interruptible_sync_poll(&pipe->wr_wait, EPOLLOUT | EPOLLWRNORM);
 	if (wake_next_reader)
@@ -618,7 +637,9 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	if (unlikely(total_len == 0))
 		return 0;
 
-	anon_pipe_prefill_and_lock(pipe, total_len);
+	ret = anon_pipe_prefill_and_lock(pipe, total_len);
+	if (ret)
+		return ret;
 
 	/*
 	 * Whether someone still reads is looked at now and each time we come
@@ -733,10 +754,15 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 			wake_up_interruptible_sync_poll(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
 		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
 		wait_event_interruptible_exclusive(pipe->wr_wait, pipe_writable(pipe));
-		mutex_lock(&pipe->mutex);
+		wake_next_writer = true;
+		if (__pipe_lock_killable(pipe)) {
+			atomic_dec(&pipe->room_waiters);
+			if (!ret)
+				ret = -ERESTARTSYS;
+			goto out_unlocked;
+		}
 		atomic_dec(&pipe->room_waiters);
 		was_empty = pipe_is_empty(pipe);
-		wake_next_writer = true;
 		if (!READ_ONCE(pipe->readers)) {
 			if ((iocb->ki_flags & IOCB_NOSIGNAL) == 0)
 				send_sig(SIGPIPE, current, 0);
@@ -750,6 +776,7 @@ out:
 		wake_next_writer = false;
 	anon_pipe_trim_and_unlock(pipe);
 
+out_unlocked:
 	/*
 	 * If we do do a wakeup event, we do a 'sync' wakeup, because we
 	 * want the reader to start processing things asap, rather than
@@ -792,7 +819,8 @@ static long pipe_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 	switch (cmd) {
 	case FIONREAD:
-		mutex_lock(&pipe->mutex);
+		if (__pipe_lock_killable(pipe))
+			return -ERESTARTSYS;
 		count = 0;
 		head = pipe->head;
 		tail = pipe->tail;
@@ -808,7 +836,8 @@ static long pipe_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 #ifdef CONFIG_WATCH_QUEUE
 	case IOC_WATCH_QUEUE_SET_SIZE: {
 		int ret;
-		mutex_lock(&pipe->mutex);
+		if (__pipe_lock_killable(pipe))
+			return -ERESTARTSYS;
 		ret = watch_queue_set_size(pipe, arg);
 		mutex_unlock(&pipe->mutex);
 		return ret;
@@ -979,7 +1008,11 @@ pipe_fasync(int fd, struct file *filp, int on)
 	struct pipe_inode_info *pipe = filp->private_data;
 	int retval = 0;
 
-	mutex_lock(&pipe->mutex);
+	/* Removal must not fail, __fput() relies on it. */
+	if (!on)
+		mutex_lock(&pipe->mutex);
+	else if (__pipe_lock_killable(pipe))
+		return -ERESTARTSYS;
 	if (filp->f_mode & FMODE_READ)
 		retval = fasync_helper(fd, filp, on, &pipe->fasync_readers);
 	if ((filp->f_mode & FMODE_WRITE) && retval >= 0) {
@@ -1347,6 +1380,9 @@ void pipe_wait_writable(struct pipe_inode_info *pipe)
  * the wait queue.
  *
  * We use the 'rd_wait' waitqueue for pipe partner waiting.
+ *
+ * Returns with the pipe lock held if the partner showed up and without it
+ * if not.
  */
 static int wait_for_partner(struct pipe_inode_info *pipe, unsigned int *cnt)
 {
@@ -1358,11 +1394,15 @@ static int wait_for_partner(struct pipe_inode_info *pipe, unsigned int *cnt)
 		pipe_unlock(pipe);
 		schedule();
 		finish_wait(&pipe->rd_wait, &rdwait);
-		pipe_lock(pipe);
+		if (pipe_lock_killable(pipe))
+			return -ERESTARTSYS;
 		if (signal_pending(current))
 			break;
 	}
-	return cur == *cnt ? -ERESTARTSYS : 0;
+	if (cur != *cnt)
+		return 0;
+	pipe_unlock(pipe);
+	return -ERESTARTSYS;
 }
 
 static void wake_up_partner(struct pipe_inode_info *pipe)
@@ -1403,7 +1443,9 @@ static int fifo_open(struct inode *inode, struct file *filp)
 	filp->private_data = pipe;
 	/* OK, we have a pipe and it's pinned down */
 
-	mutex_lock(&pipe->mutex);
+	ret = __pipe_lock_killable(pipe);
+	if (ret)
+		goto err_unlocked;
 
 	/* We can only do regular read/write on fifos */
 	stream_open(inode, filp);
@@ -1479,17 +1521,18 @@ err_rd:
 	if (pipe_del_users(inode, pipe, FMODE_READ))
 		wake_up_interruptible(&pipe->wr_wait);
 	ret = -ERESTARTSYS;
-	goto err;
+	goto err_unlocked;
 
 err_wr:
 	if (pipe_del_users(inode, pipe, FMODE_WRITE))
 		wake_up_interruptible_all(&pipe->rd_wait);
 	ret = -ERESTARTSYS;
-	goto err;
+	goto err_unlocked;
 
 err:
 	mutex_unlock(&pipe->mutex);
 
+err_unlocked:
 	put_pipe_info(inode, pipe);
 	return ret;
 }
@@ -1527,8 +1570,7 @@ static int pipe_wait_unreserved(struct pipe_inode_info *pipe)
 	mutex_unlock(&pipe->mutex);
 	if (wait_event_interruptible(pipe->wr_wait, !READ_ONCE(pipe->reserve_waiters)))
 		return -ERESTARTNOINTR;
-	mutex_lock(&pipe->mutex);
-	return 0;
+	return __pipe_lock_killable(pipe);
 }
 
 /* The size of the pipe in slots: what is reserved is off ->max_usage. */
@@ -1738,7 +1780,9 @@ long pipe_fcntl(struct file *file, unsigned int cmd, unsigned int arg)
 	if (!pipe)
 		return -EBADF;
 
-	mutex_lock(&pipe->mutex);
+	ret = __pipe_lock_killable(pipe);
+	if (ret)
+		return ret;
 
 	switch (cmd) {
 	case F_SETPIPE_SZ:
