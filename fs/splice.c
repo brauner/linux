@@ -1645,11 +1645,101 @@ static size_t vmsplice_link_pages(struct pipe_inode_info *pipe,
 	return total;
 }
 
-static int pipe_to_user(struct pipe_inode_info *pipe, struct pipe_buffer *buf,
-			struct splice_desc *sd)
+/* Take @len bytes out of the buffer at the tail of @pipe, which is locked. */
+static bool pipe_feed_user_consume(struct pipe_inode_info *pipe,
+				   struct splice_desc *sd, size_t len)
 {
-	int n = copy_page_to_iter(buf->page, buf->offset, sd->len, sd->u.data);
-	return n == sd->len ? n : -EFAULT;
+	struct pipe_buffer *buf = pipe_buf(pipe, pipe->tail);
+
+	buf->offset += len;
+	buf->len -= len;
+
+	sd->num_spliced += len;
+	sd->pos += len;
+	sd->total_len -= len;
+
+	if (buf->len)
+		return false;
+	pipe_buf_release(pipe, buf);
+	pipe->tail++;
+	if (pipe->files)
+		sd->need_wakeup = true;
+	return true;
+}
+
+/*
+ * The memory of a vmsplice() needs page faults: copy a batch without the pipe
+ * lock and take it out. Returns what pipe_feed_user() returns.
+ */
+static noinline int pipe_feed_user_fault(struct pipe_inode_info *pipe,
+					 struct splice_desc *sd)
+{
+	struct bio_vec bvec[PIPE_DEF_BUFFERS] __uninitialized;
+	unsigned int copied, nr, i;
+
+	copied = pipe_copy_tail_fault(pipe, sd->u.data, sd->total_len, bvec,
+				      &nr, &sd->need_wakeup);
+
+	/* The ring may be a different one now. */
+	for (i = 0; i < copied; i++) {
+		/* Only the last buffer of a batch can have data left. */
+		if (!pipe_feed_user_consume(pipe, sd, bvec[i].bv_len) &&
+		    WARN_ON_ONCE(i + 1 < copied))
+			break;
+	}
+	pipe_unclaim(pipe);
+	if (copied < nr)
+		return -EFAULT;
+	return sd->total_len ? 1 : 0;
+}
+
+/*
+ * splice_from_pipe_feed() for user memory. A page fault there is taken
+ * without the pipe lock.
+ */
+static int pipe_feed_user(struct pipe_inode_info *pipe, struct splice_desc *sd,
+			  bool *faulted)
+{
+	while (!pipe_is_empty(pipe)) {
+		struct pipe_buffer *buf = pipe_buf(pipe, pipe->tail);
+		size_t len = min_t(size_t, buf->len, sd->total_len);
+		size_t copied = 0;
+		int ret;
+
+		if (!len)
+			return 0;
+
+		ret = pipe_buf_confirm(pipe, buf);
+		if (unlikely(ret)) {
+			if (ret == -ENODATA)
+				ret = 0;
+			return ret;
+		}
+
+		/* Memory that needed a page fault once likely needs more. */
+		if (likely(!*faulted))
+			copied = copy_page_to_iter_nofault(buf->page, buf->offset,
+							   len, sd->u.data);
+		if (unlikely(copied < len)) {
+			/* This buffer and more without the pipe lock. */
+			iov_iter_revert(sd->u.data, copied);
+			if (!*faulted) {
+				sd->total_len = pipe_tail_bytes(pipe,
+								sd->total_len);
+				*faulted = true;
+			}
+			ret = pipe_feed_user_fault(pipe, sd);
+			if (ret <= 0)
+				return ret;
+			continue;
+		}
+
+		pipe_feed_user_consume(pipe, sd, len);
+		if (!sd->total_len)
+			return 0;
+	}
+
+	return 1;
 }
 
 /*
@@ -1665,6 +1755,7 @@ static ssize_t vmsplice_to_user(struct file *file, struct iov_iter *iter,
 		.flags = flags,
 		.u.data = iter
 	};
+	bool faulted = false;
 	ssize_t ret = 0;
 
 	if (!pipe)
@@ -1676,8 +1767,19 @@ static ssize_t vmsplice_to_user(struct file *file, struct iov_iter *iter,
 		ret = pipe_lock_killable(pipe);
 		if (ret)
 			return ret;
-		ret = __splice_from_pipe(pipe, &sd, pipe_to_user);
+
+		splice_from_pipe_begin(&sd);
+		do {
+			cond_resched();
+			ret = splice_from_pipe_next(pipe, &sd);
+			if (ret > 0)
+				ret = pipe_feed_user(pipe, &sd, &faulted);
+		} while (ret > 0);
+		splice_from_pipe_end(pipe, &sd);
 		pipe_unlock(pipe);
+
+		if (sd.num_spliced)
+			ret = sd.num_spliced;
 	}
 
 	if (ret > 0)
@@ -1763,7 +1865,7 @@ static ssize_t vmsplice_to_pipe(struct file *file, struct iov_iter *iter,
  *	- Lots of nasty vm tricks, that are neither fast nor flexible (it
  *	  has restriction limitations on both ends of the pipe).
  *
- * Currently we punt and implement it as a normal copy, see pipe_to_user().
+ * Currently we punt and implement it as a normal copy, see pipe_feed_user().
  *
  */
 SYSCALL_DEFINE4(vmsplice, int, fd, const struct iovec __user *, uiov,
