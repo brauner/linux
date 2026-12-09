@@ -1904,6 +1904,11 @@ static ssize_t fuse_dev_splice_write(struct pipe_inode_info *pipe,
 
 	pipe_lock(pipe);
 
+	/* This doesn't wait for data but someone may still be at the tail. */
+	ret = pipe_wait_unclaimed(pipe, flags & SPLICE_F_NONBLOCK);
+	if (ret)
+		return ret;
+
 	head = pipe->head;
 	tail = pipe->tail;
 	count = pipe_occupancy(head, tail);
