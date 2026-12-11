@@ -1149,7 +1149,7 @@ static noinline int anon_pipe_write_fault(struct pipe_write_state *wr,
 	struct iov_iter *from = wr->from;
 	struct page *stack[PIPE_DEF_BUFFERS], **pages = stack;
 	struct page *mpage = NULL, *page;
-	unsigned int nr, reserved, npages, got = 0, n = 0, i;
+	unsigned int reserved, npages, got = 0, n = 0, i;
 	size_t copied, last = PAGE_SIZE;
 	int error = 0;
 
@@ -1158,21 +1158,25 @@ static noinline int anon_pipe_write_fault(struct pipe_write_state *wr,
 	 * sleep for room. The merge bytes only get a slot if one is left over.
 	 */
 	npages = DIV_ROUND_UP(iov_iter_count(from) - merge, PAGE_SIZE);
-	nr = min(npages + !!merge, pipe_free_slots(pipe));
-	if (nr > ARRAY_SIZE(stack)) {
-		pages = kvmalloc_objs(*pages, nr, GFP_KERNEL_ACCOUNT | __GFP_NOWARN);
-		if (!pages) {
-			pages = stack;
-			nr = ARRAY_SIZE(stack);
-		}
-	}
-	reserved = __pipe_reserve(pipe, nr);
+	reserved = __pipe_reserve(pipe, min(npages + !!merge, pipe_free_slots(pipe)));
 	npages = min(npages, reserved);
-	while (got < npages && (page = anon_pipe_prealloc_pop(&pipe->prealloc)))
-		pages[got++] = page;
+	while (got < min_t(unsigned int, npages, ARRAY_SIZE(stack)) &&
+	       (page = anon_pipe_prealloc_pop(&pipe->prealloc)))
+		stack[got++] = page;
 	pipe_write_unlock(wr);
 	/* Readers can keep the pipe from filling up and the write going. */
 	cond_resched();
+
+	/* Freed with the pipe locked, where vfree() could sleep: no kvmalloc(). */
+	if (npages > ARRAY_SIZE(stack)) {
+		pages = kmalloc_objs(*pages, npages, GFP_KERNEL_ACCOUNT | __GFP_NOWARN);
+		if (pages) {
+			memcpy(pages, stack, got * sizeof(*pages));
+		} else {
+			pages = stack;
+			npages = ARRAY_SIZE(stack);
+		}
+	}
 
 	if (merge) {
 		mpage = alloc_page(GFP_HIGHUSER | __GFP_ACCOUNT);
@@ -1239,7 +1243,7 @@ static noinline int anon_pipe_write_fault(struct pipe_write_state *wr,
 	while (n < got)
 		anon_pipe_put_page(pipe, pages[n++]);
 	if (pages != stack)
-		kvfree(pages);
+		kfree(pages);
 	if (error && !wr->ret)
 		wr->ret = error;
 	return error;
