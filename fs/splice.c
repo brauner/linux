@@ -1691,42 +1691,45 @@ static bool pipe_feed_user_consume(struct pipe_inode_info *pipe,
 }
 
 /* Copy a batch without the pipe lock. Returns like pipe_feed_user(). */
-static noinline int pipe_feed_user_fault(struct pipe_inode_info *pipe,
-					 struct splice_desc *sd)
+static noinline int pipe_feed_user_unlocked(struct pipe_inode_info *pipe,
+					    struct splice_desc *sd)
 {
-	struct bio_vec bvec[PIPE_DEF_BUFFERS] __uninitialized;
+	struct pipe_buffer bufs[PIPE_DEF_BUFFERS] __uninitialized;
 	unsigned int copied, nr, i;
+	int error;
 
-	nr = pipe_claim_tail(pipe, sd->total_len, sd->end, bvec);
+	nr = pipe_claim_tail(pipe, sd->total_len, sd->end, bufs);
 	/* Like read(): wake the writers for the room made so far. */
 	pipe_unlock(pipe);
 	if (sd->need_wakeup) {
 		pipe_wake_writers(pipe);
 		sd->need_wakeup = false;
 	}
-	copied = pipe_copy_claimed(bvec, nr, sd->u.data);
+	copied = pipe_copy_claimed(pipe, bufs, nr, sd->u.data, &error);
 	pipe_lock(pipe);
 
 	/* The ring may be a different one now. */
 	for (i = 0; i < copied; i++) {
 		/* Only the last buffer of a batch can have data left. */
-		if (!pipe_feed_user_consume(pipe, sd, bvec[i].bv_len) &&
+		if (!pipe_feed_user_consume(pipe, sd, bufs[i].len) &&
 		    WARN_ON_ONCE(i + 1 < copied))
 			break;
 	}
 	pipe_unclaim(pipe);
-	if (copied < nr)
-		return -EFAULT;
+	if (error == -ENODATA)
+		return 0;
+	if (error)
+		return error;
 	return sd->total_len ? 1 : 0;
 }
 
 /*
- * splice_from_pipe_feed() for user memory. A page fault there is taken
- * without the pipe lock.
+ * splice_from_pipe_feed() for user memory. A page fault there and waiting for
+ * a buffer to be confirmed happen without the pipe lock.
  */
 static int pipe_feed_user(struct pipe_inode_info *pipe, struct splice_desc *sd)
 {
-	bool faulted = false;
+	bool unlocked = false;
 
 	/* Up to where the pipe ended when the splice started to take. */
 	while (!pipe_empty(sd->end, pipe->tail)) {
@@ -1738,15 +1741,8 @@ static int pipe_feed_user(struct pipe_inode_info *pipe, struct splice_desc *sd)
 		if (!len)
 			return 0;
 
-		ret = pipe_buf_confirm(pipe, buf);
-		if (unlikely(ret)) {
-			if (ret == -ENODATA)
-				ret = 0;
-			return ret;
-		}
-
 		/* Memory that needed a page fault once likely needs more. */
-		if (likely(!faulted)) {
+		if (likely(!unlocked && !pipe_buf_try_confirm(pipe, buf))) {
 			pagefault_disable();
 			copied = copy_page_to_iter(buf->page, buf->offset,
 						   len, sd->u.data);
@@ -1755,8 +1751,8 @@ static int pipe_feed_user(struct pipe_inode_info *pipe, struct splice_desc *sd)
 		if (unlikely(copied < len)) {
 			/* This buffer and more without the pipe lock. */
 			iov_iter_revert(sd->u.data, copied);
-			faulted = true;
-			ret = pipe_feed_user_fault(pipe, sd);
+			unlocked = true;
+			ret = pipe_feed_user_unlocked(pipe, sd);
 			if (ret <= 0)
 				return ret;
 			continue;
