@@ -630,7 +630,8 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 		.pos = *ppos,
 		.u.file = out,
 	};
-	int nbufs = READ_ONCE(pipe->max_usage);
+	/* All of the ring: a reservation takes slots off ->max_usage. */
+	int nbufs = READ_ONCE(pipe->ring_size);
 	struct bio_vec *array;
 	ssize_t ret;
 
@@ -656,16 +657,6 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 		ret = splice_from_pipe_next(pipe, &sd);
 		if (ret <= 0)
 			break;
-
-		if (unlikely(nbufs < pipe->max_usage)) {
-			kfree(array);
-			nbufs = pipe->max_usage;
-			array = kzalloc_objs(struct bio_vec, nbufs);
-			if (!array) {
-				ret = -ENOMEM;
-				break;
-			}
-		}
 
 		head = sd.end;
 		tail = pipe->tail;
@@ -711,6 +702,17 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 			ret = out->f_op->write_iter(&kiocb, &from);
 		else if (ret == -ENODATA)
 			ret = 0;
+		/* A pipe that grew gets a vector to match for the next batch. */
+		if (unlikely(nbufs < READ_ONCE(pipe->ring_size))) {
+			int size = READ_ONCE(pipe->ring_size);
+			struct bio_vec *bigger = kzalloc_objs(struct bio_vec, size);
+
+			if (bigger) {
+				kfree(array);
+				array = bigger;
+				nbufs = size;
+			}
+		}
 		pipe_lock(pipe);
 
 		sd.pos = kiocb.ki_pos;
@@ -749,10 +751,10 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 		}
 		pipe_unclaim(pipe);
 	}
-	kfree(array);
 	splice_from_pipe_end(pipe, &sd);
 
 	pipe_unlock(pipe);
+	kfree(array);
 
 	if (sd.num_spliced)
 		ret = sd.num_spliced;
