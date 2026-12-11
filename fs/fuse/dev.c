@@ -1902,21 +1902,30 @@ static ssize_t fuse_dev_splice_write(struct pipe_inode_info *pipe,
 	if (!fud)
 		return -EPERM;
 
-	pipe_lock(pipe);
-
-	/* This doesn't wait for data but someone may still be at the tail. */
-	ret = pipe_wait_unclaimed(pipe, flags & SPLICE_F_NONBLOCK);
-	if (ret)
-		return ret;
-
-	head = pipe->head;
-	tail = pipe->tail;
-	count = pipe_occupancy(head, tail);
-
+	/* For what is in the pipe now, allocated without the pipe lock. */
+	count = pipe_buf_usage_lockless(pipe);
 	bufs = kvmalloc_objs(struct pipe_buffer, count);
-	if (!bufs) {
+
+	for (;;) {
+		pipe_lock(pipe);
+
+		/* This doesn't wait for data but someone may still be at the tail. */
+		ret = pipe_wait_unclaimed(pipe, flags & SPLICE_F_NONBLOCK);
+		if (ret)
+			goto out_unlocked;
+
+		head = pipe->head;
+		tail = pipe->tail;
+		if (bufs && pipe_occupancy(head, tail) <= count)
+			break;
+
+		/* It filled up meanwhile: a bigger one, and look again. */
+		count = pipe_occupancy(head, tail);
 		pipe_unlock(pipe);
-		return -ENOMEM;
+		kvfree(bufs);
+		bufs = kvmalloc_objs(struct pipe_buffer, count);
+		if (!bufs)
+			return -ENOMEM;
 	}
 
 	nbuf = 0;
@@ -1974,7 +1983,7 @@ out_free:
 			pipe_buf_release(pipe, buf);
 	}
 	pipe_unlock(pipe);
-
+out_unlocked:
 	kvfree(bufs);
 	return ret;
 }
