@@ -346,6 +346,29 @@ static void wakeup_pipe_writers(struct pipe_inode_info *pipe)
 	kill_fasync(&pipe->fasync_writers, SIGIO, POLL_OUT);
 }
 
+/*
+ * Confirm the buffer at the tail of @pipe, which is locked, without the pipe
+ * lock, as that may wait. It is claimed meanwhile.
+ */
+static noinline int splice_confirm_tail(struct pipe_inode_info *pipe,
+					struct splice_desc *sd)
+{
+	/* A copy: the ring may be resized meanwhile. */
+	struct pipe_buffer buf = *pipe_buf(pipe, pipe->tail);
+	int ret;
+
+	pipe_claim(pipe, 1);
+	pipe_unlock(pipe);
+	if (sd->need_wakeup) {
+		wakeup_pipe_writers(pipe);
+		sd->need_wakeup = false;
+	}
+	ret = pipe_buf_confirm(pipe, &buf);
+	pipe_lock(pipe);
+	pipe_unclaim(pipe);
+	return ret;
+}
+
 /**
  * splice_from_pipe_feed - feed available data from a pipe to a file
  * @pipe:	pipe to splice from
@@ -369,7 +392,7 @@ static void wakeup_pipe_writers(struct pipe_inode_info *pipe)
 static int splice_from_pipe_feed(struct pipe_inode_info *pipe, struct splice_desc *sd,
 			  splice_actor *actor)
 {
-	unsigned int head = pipe->head;
+	unsigned int head = sd->end;
 	unsigned int tail = pipe->tail;
 	int ret;
 
@@ -380,11 +403,15 @@ static int splice_from_pipe_feed(struct pipe_inode_info *pipe, struct splice_des
 		if (sd->len > sd->total_len)
 			sd->len = sd->total_len;
 
-		ret = pipe_buf_confirm(pipe, buf);
-		if (unlikely(ret)) {
-			if (ret == -ENODATA)
-				ret = 0;
-			return ret;
+		if (unlikely(pipe_buf_try_confirm(pipe, buf))) {
+			ret = splice_confirm_tail(pipe, sd);
+			if (ret) {
+				if (ret == -ENODATA)
+					ret = 0;
+				return ret;
+			}
+			/* The ring may be a different one now. */
+			buf = pipe_buf(pipe, tail);
 		}
 
 		ret = actor(pipe, buf, sd);
@@ -618,6 +645,8 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 
 	splice_from_pipe_begin(&sd);
 	while (sd.total_len) {
+		struct pipe_buffer unconfirmed;
+		bool confirm = false;
 		struct kiocb kiocb;
 		struct iov_iter from;
 		unsigned int head, tail;
@@ -652,11 +681,12 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 				continue;
 			this_len = min(this_len, left);
 
-			ret = pipe_buf_confirm(pipe, buf);
-			if (unlikely(ret)) {
-				if (ret == -ENODATA)
-					ret = 0;
-				goto done;
+			/* One that has to wait to be confirmed can only be first. */
+			if (unlikely(pipe_buf_try_confirm(pipe, buf))) {
+				if (n)
+					break;
+				unconfirmed = *buf;
+				confirm = true;
 			}
 
 			bvec_set_page(&array[n], buf->page, this_len,
@@ -676,7 +706,11 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 			wakeup_pipe_writers(pipe);
 			sd.need_wakeup = false;
 		}
-		ret = out->f_op->write_iter(&kiocb, &from);
+		ret = confirm ? pipe_buf_confirm(pipe, &unconfirmed) : 0;
+		if (likely(!ret))
+			ret = out->f_op->write_iter(&kiocb, &from);
+		else if (ret == -ENODATA)
+			ret = 0;
 		pipe_lock(pipe);
 
 		sd.pos = kiocb.ki_pos;
@@ -715,7 +749,6 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 		}
 		pipe_unclaim(pipe);
 	}
-done:
 	kfree(array);
 	splice_from_pipe_end(pipe, &sd);
 
@@ -757,7 +790,9 @@ ssize_t splice_to_socket(struct pipe_inode_info *pipe, struct file *out,
 	pipe_lock(pipe);
 
 	while (len > 0) {
+		struct pipe_buffer unconfirmed;
 		unsigned int head, tail, bc = 0;
+		bool confirm = false;
 		size_t remain = len;
 
 		/*
@@ -810,11 +845,12 @@ ssize_t splice_to_socket(struct pipe_inode_info *pipe, struct file *out,
 
 			seg = min_t(size_t, remain, buf->len);
 
-			ret = pipe_buf_confirm(pipe, buf);
-			if (unlikely(ret)) {
-				if (ret == -ENODATA)
-					ret = 0;
-				break;
+			/* One that has to wait to be confirmed can only be first. */
+			if (unlikely(pipe_buf_try_confirm(pipe, buf))) {
+				if (bc)
+					break;
+				unconfirmed = *buf;
+				confirm = true;
 			}
 
 			bvec_set_page(&bvec[bc++], buf->page, seg, buf->offset);
@@ -845,7 +881,11 @@ ssize_t splice_to_socket(struct pipe_inode_info *pipe, struct file *out,
 			wakeup_pipe_writers(pipe);
 			need_wakeup = false;
 		}
-		ret = sock_sendmsg(sock, &msg);
+		ret = confirm ? pipe_buf_confirm(pipe, &unconfirmed) : 0;
+		if (likely(!ret))
+			ret = sock_sendmsg(sock, &msg);
+		else if (ret == -ENODATA)
+			ret = 0;
 		pipe_lock(pipe);
 
 		if (ret <= 0) {
