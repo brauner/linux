@@ -300,8 +300,9 @@ static struct page *anon_pipe_get_page(struct pipe_inode_info *pipe)
 	if (page)
 		return page;
 
-	/* FWIW: This is called with pipe->mutex held */
-	return alloc_page(GFP_HIGHUSER | __GFP_ACCOUNT);
+	/* FWIW: This is called with pipe->mutex held, so no direct reclaim. */
+	return alloc_page((GFP_HIGHUSER | __GFP_ACCOUNT | __GFP_NOWARN) &
+			  ~__GFP_DIRECT_RECLAIM);
 }
 
 static void anon_pipe_put_page(struct pipe_inode_info *pipe,
@@ -1142,8 +1143,8 @@ static bool anon_pipe_write_merge(struct pipe_inode_info *pipe,
  * this lock hold added must be taken back first, but for what an earlier call
  * put in (@wr->added).
  */
-static noinline int anon_pipe_write_fault(struct pipe_write_state *wr,
-					  size_t merge)
+static noinline int anon_pipe_write_unlocked(struct pipe_write_state *wr,
+					     size_t merge)
 {
 	struct pipe_inode_info *pipe = wr->pipe;
 	struct iov_iter *from = wr->from;
@@ -1328,7 +1329,7 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 				/* Nothing is in the pipe yet. */
 				iov_iter_revert(from, wr.ret);
 				wr.ret = 0;
-				error = anon_pipe_write_fault(&wr, chars);
+				error = anon_pipe_write_unlocked(&wr, chars);
 				head = pipe->head;
 				if (error)
 					goto out;
@@ -1348,9 +1349,19 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 
 			page = anon_pipe_get_page(pipe);
 			if (unlikely(!page)) {
-				if (!wr.ret)
-					wr.ret = -ENOMEM;
-				goto out;
+				int error;
+
+				/*
+				 * Without a page the write goes on like after a
+				 * fault. The merged bytes go first again.
+				 */
+				wr.ret -= anon_pipe_write_undo(pipe, head, merged, from);
+				error = anon_pipe_write_unlocked(&wr, merged);
+				head = pipe->head;
+				merged = 0;
+				if (error || !iov_iter_count(from))
+					goto out;
+				continue;
 			}
 
 			/* No page faults with the pipe locked. */
@@ -1363,7 +1374,7 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 				anon_pipe_put_page(pipe, page);
 				/* The merged bytes go first again. */
 				wr.ret -= anon_pipe_write_undo(pipe, head, merged, from);
-				error = anon_pipe_write_fault(&wr, merged);
+				error = anon_pipe_write_unlocked(&wr, merged);
 				head = pipe->head;
 				merged = 0;
 				if (error || !iov_iter_count(from))
