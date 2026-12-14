@@ -80,6 +80,7 @@ struct anon_pipe_prealloc {
  *	@lock: spinlock protecting the whole thing
  *	@rd_wait: reader wait point in case of empty pipe
  *	@wr_wait: writer wait point in case of full pipe
+ *	@user: the user who created this pipe
  *	@pipe_index: the pipe indeces
  *	@note_loss: The next read() should insert a data-lost message
  *	@max_usage: The maximum number of slots that may be used in the ring,
@@ -104,26 +105,24 @@ struct anon_pipe_prealloc {
  *	@fasync_readers: reader side fasync
  *	@fasync_writers: writer side fasync
  *	@bufs: the circular array of pipe buffers
- *	@user: the user who created this pipe
  *	@watch_queue: If this pipe is a watch_queue, this is the stuff for that
  **/
 struct pipe_inode_info {
 	spinlock_t lock;
 	wait_queue_head_t rd_wait, wr_wait;
+	/* Here so that head and tail aren't on the cacheline of the lock. */
+	struct user_struct *user;
 
 	union pipe_index;
 
 	unsigned int max_usage;
 	unsigned int ring_size;
-	unsigned int nr_accounted;
 	unsigned int readers;
 	unsigned int writers;
 	unsigned int files;
 	unsigned int claimed;
 	unsigned int reserved;
 	unsigned int room_waiters;
-	unsigned int r_counter;
-	unsigned int w_counter;
 	bool pseudo_edgetrigger;
 	bool claim_waiters;
 	bool reserve_waiters;
@@ -133,14 +132,18 @@ struct pipe_inode_info {
 #ifdef CONFIG_WATCH_QUEUE
 	bool note_loss;
 #endif
+	/* Its count is on the cacheline of head and tail. */
 	struct anon_pipe_prealloc prealloc;
 	struct fasync_struct *fasync_readers;
 	struct fasync_struct *fasync_writers;
 	struct pipe_buffer *bufs;
-	struct user_struct *user;
 #ifdef CONFIG_WATCH_QUEUE
 	struct watch_queue *watch_queue;
 #endif
+	/* Reads and writes don't use these. */
+	unsigned int nr_accounted;
+	unsigned int r_counter;
+	unsigned int w_counter;
 };
 
 struct pipe_buf_operations {
