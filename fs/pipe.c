@@ -90,7 +90,7 @@ static int pipe_lock_cmp_fn(const struct lockdep_map *a,
 void pipe_lock(struct pipe_inode_info *pipe)
 {
 	if (pipe->files)
-		mutex_lock(&pipe->mutex);
+		spin_lock(&pipe->lock);
 }
 EXPORT_SYMBOL(pipe_lock);
 
@@ -161,7 +161,7 @@ static noinline void __pipe_unlock_wake(struct pipe_inode_info *pipe)
 				wake &= ~PIPE_WAKE_SIGIO;
 		}
 	}
-	mutex_unlock(&pipe->mutex);
+	spin_unlock(&pipe->lock);
 
 	if (wake & PIPE_WAKE_READERS)
 		wake_up_all(&pipe->rd_wait);
@@ -181,7 +181,7 @@ static __always_inline void __pipe_unlock(struct pipe_inode_info *pipe)
 	if (unlikely(pipe->wake_pending))
 		__pipe_unlock_wake(pipe);
 	else
-		mutex_unlock(&pipe->mutex);
+		spin_unlock(&pipe->lock);
 }
 
 void pipe_unlock(struct pipe_inode_info *pipe)
@@ -232,7 +232,7 @@ static bool anon_pipe_prealloc_push(struct anon_pipe_prealloc *prealloc,
 }
 
 /*
- * Top up the pipe's own pool, then take pipe->mutex and return with it held.
+ * Top up the pipe's own pool, then take the pipe lock and return with it held.
  * The shortfall is allocated outside the lock; the push and the caller's write
  * then run under a single lock acquisition, avoiding a separate prefill
  * lock/unlock cycle. anon_pipe_get_page() drains the pool instead of allocating
@@ -250,7 +250,7 @@ static void anon_pipe_prefill_and_lock(struct pipe_inode_info *pipe, size_t tota
 	need = want - have;
 
 	if (!need) {
-		mutex_lock(&pipe->mutex);
+		spin_lock(&pipe->lock);
 		return;
 	}
 
@@ -262,7 +262,7 @@ static void anon_pipe_prefill_and_lock(struct pipe_inode_info *pipe, size_t tota
 		pages[n++] = page;
 	}
 
-	mutex_lock(&pipe->mutex);
+	spin_lock(&pipe->lock);
 	while (n && anon_pipe_prealloc_push(&pipe->prealloc, pages[n - 1]))
 		n--;
 
@@ -275,7 +275,7 @@ static void anon_pipe_prefill_and_lock(struct pipe_inode_info *pipe, size_t tota
 }
 
 /*
- * Called with pipe->mutex held. Trim the pool down to PIPE_PREALLOC_KEEP under
+ * Called with the pipe lock held. Trim the pool down to PIPE_PREALLOC_KEEP under
  * the lock, drop it, then free the excess outside the critical section.
  */
 static void anon_pipe_trim_and_unlock(struct pipe_inode_info *pipe)
@@ -295,12 +295,12 @@ static struct page *anon_pipe_get_page(struct pipe_inode_info *pipe)
 {
 	struct page *page;
 
-	/* Drain the prealloc pool before allocating. Called with mutex held. */
+	/* Drain the prealloc pool before allocating. Called with the pipe lock held. */
 	page = anon_pipe_prealloc_pop(&pipe->prealloc);
 	if (page)
 		return page;
 
-	/* FWIW: This is called with pipe->mutex held, so no direct reclaim. */
+	/* This is called with the pipe lock held, a spinlock: no direct reclaim. */
 	return alloc_page((GFP_HIGHUSER | __GFP_ACCOUNT | __GFP_NOWARN) &
 			  ~__GFP_DIRECT_RECLAIM);
 }
@@ -780,26 +780,11 @@ static inline unsigned int pipe_update_tail(struct pipe_inode_info *pipe,
 {
 	pipe_buf_release(pipe, buf);
 
-	/*
-	 * If the pipe has a watch_queue, we need additional protection
-	 * by the spinlock because notifications get posted with only
-	 * this spinlock, no mutex
-	 */
-	if (pipe_has_watch_queue(pipe)) {
-		spin_lock_irq(&pipe->rd_wait.lock);
 #ifdef CONFIG_WATCH_QUEUE
-		if (buf->flags & PIPE_BUF_FLAG_LOSS)
-			pipe->note_loss = true;
+	/* Notifications are posted with the pipe locked as well. */
+	if (pipe_has_watch_queue(pipe) && (buf->flags & PIPE_BUF_FLAG_LOSS))
+		pipe->note_loss = true;
 #endif
-		pipe->tail = ++tail;
-		spin_unlock_irq(&pipe->rd_wait.lock);
-		return tail;
-	}
-
-	/*
-	 * Without a watch_queue, we can simply increment the tail
-	 * without the spinlock - the mutex is enough.
-	 */
 	pipe->tail = ++tail;
 	return tail;
 }
@@ -916,7 +901,7 @@ static noinline bool anon_pipe_read_loss_fault(struct pipe_read_state *rd,
 
 	pipe_read_unlock(rd);
 	copied = copy_to_iter(n, sizeof(*n), rd->to);
-	mutex_lock(&pipe->mutex);
+	spin_lock(&pipe->lock);
 	if (copied != sizeof(*n)) {
 		if (rd->ret == 0)
 			rd->ret = -EFAULT;
@@ -949,7 +934,7 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 	if (unlikely(rd.total_len == 0))
 		return 0;
 
-	mutex_lock(&pipe->mutex);
+	spin_lock(&pipe->lock);
 
 	/*
 	 * We only wake up writers if the pipe was full when we started reading
@@ -1078,7 +1063,7 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 			return -ERESTARTSYS;
 
 		rd.wake_next_reader = true;
-		mutex_lock(&pipe->mutex);
+		spin_lock(&pipe->lock);
 	}
 	if (!pipe_has_data(pipe))
 		rd.wake_next_reader = false;
@@ -1475,7 +1460,7 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 			wake_up_interruptible_sync_poll(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
 		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
 		wait_event_interruptible_exclusive(pipe->wr_wait, pipe_writable(pipe));
-		mutex_lock(&pipe->mutex);
+		spin_lock(&pipe->lock);
 		pipe->room_waiters--;
 		head = pipe->head;
 		wr.was_empty = pipe_empty(head, pipe->tail);
@@ -1539,7 +1524,7 @@ static long pipe_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 	switch (cmd) {
 	case FIONREAD:
-		mutex_lock(&pipe->mutex);
+		spin_lock(&pipe->lock);
 		count = 0;
 		head = pipe->head;
 		tail = pipe->tail;
@@ -1669,7 +1654,7 @@ pipe_release(struct inode *inode, struct file *file)
 {
 	struct pipe_inode_info *pipe = file->private_data;
 
-	mutex_lock(&pipe->mutex);
+	spin_lock(&pipe->lock);
 	if (file->f_mode & FMODE_READ)
 		pipe->readers--;
 	if (file->f_mode & FMODE_WRITE)
@@ -1777,8 +1762,8 @@ static struct pipe_inode_info *__alloc_pipe_info(bool account)
 		pipe->ring_size = pipe_bufs;
 		pipe->nr_accounted = account ? pipe_bufs : 0;
 		pipe->user = user;
-		mutex_init(&pipe->mutex);
-		lock_set_cmp_fn(&pipe->mutex, pipe_lock_cmp_fn, NULL);
+		spin_lock_init(&pipe->lock);
+		lock_set_cmp_fn(&pipe->lock, pipe_lock_cmp_fn, NULL);
 		return pipe;
 	}
 
@@ -2126,7 +2111,7 @@ static int fifo_open(struct inode *inode, struct file *filp)
 	filp->private_data = pipe;
 	/* OK, we have a pipe and it's pinned down */
 
-	mutex_lock(&pipe->mutex);
+	spin_lock(&pipe->lock);
 
 	/* We can only do regular read/write on fifos */
 	stream_open(inode, filp);
@@ -2250,7 +2235,7 @@ static int pipe_wait_unreserved(struct pipe_inode_info *pipe)
 	__pipe_unlock(pipe);
 	if (wait_event_interruptible(pipe->wr_wait, !READ_ONCE(pipe->reserve_waiters)))
 		return -ERESTARTNOINTR;
-	mutex_lock(&pipe->mutex);
+	spin_lock(&pipe->lock);
 	return 0;
 }
 
@@ -2304,16 +2289,13 @@ int pipe_resize_ring(struct pipe_inode_info *pipe, unsigned int nr_slots,
 	if (!bufs)
 		return 0;
 
-	spin_lock_irq(&pipe->rd_wait.lock);
 	mask = pipe->ring_size - 1;
 	head = pipe->head;
 	tail = pipe->tail;
 
 	n = pipe_occupancy(head, tail);
-	if (nr_slots < n + pipe->reserved) {
-		spin_unlock_irq(&pipe->rd_wait.lock);
+	if (nr_slots < n + pipe->reserved)
 		return -EBUSY;
-	}
 
 	/* Every buffer keeps its index: head and tail stay as they are. */
 	for (; n; n--, tail++)
@@ -2329,8 +2311,6 @@ int pipe_resize_ring(struct pipe_inode_info *pipe, unsigned int nr_slots,
 		pipe->max_usage = nr_slots - pipe->reserved;
 		pipe->nr_accounted = nr_slots;
 	}
-
-	spin_unlock_irq(&pipe->rd_wait.lock);
 
 	/* This might have made more room for writers */
 	wake_up_interruptible_poll(&pipe->wr_wait, EPOLLOUT | EPOLLWRNORM);
@@ -2475,7 +2455,7 @@ long pipe_fcntl(struct file *file, unsigned int cmd, unsigned int arg)
 	if (!pipe)
 		return -EBADF;
 
-	mutex_lock(&pipe->mutex);
+	spin_lock(&pipe->lock);
 
 	switch (cmd) {
 	case F_SETPIPE_SZ:
@@ -2490,7 +2470,7 @@ long pipe_fcntl(struct file *file, unsigned int cmd, unsigned int arg)
 			rs.bufs = pipe_alloc_ring(round_pipe_size(arg) >> PAGE_SHIFT);
 			if (!rs.bufs)
 				return -ENOMEM;
-			mutex_lock(&pipe->mutex);
+			spin_lock(&pipe->lock);
 		}
 		break;
 	case F_GETPIPE_SZ:

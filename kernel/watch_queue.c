@@ -100,7 +100,7 @@ static bool post_one_notification(struct watch_queue *wqueue,
 	unsigned int head, tail, note, offset, len, nr_notes;
 	bool done = false;
 
-	spin_lock_irq(&pipe->rd_wait.lock);
+	spin_lock(&pipe->lock);
 
 	head = pipe->head;
 	tail = pipe->tail;
@@ -131,16 +131,17 @@ static bool post_one_notification(struct watch_queue *wqueue,
 	smp_store_release(&pipe->head, head + 1); /* vs pipe_read() */
 
 	if (!test_and_clear_bit(note, wqueue->notes_bitmap)) {
-		spin_unlock_irq(&pipe->rd_wait.lock);
+		spin_unlock(&pipe->lock);
 		BUG();
 	}
-	wake_up_interruptible_sync_poll_locked(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
 	done = true;
 
 out:
-	spin_unlock_irq(&pipe->rd_wait.lock);
-	if (done)
+	spin_unlock(&pipe->lock);
+	if (done) {
+		wake_up_interruptible_sync_poll(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
 		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
+	}
 	return done;
 
 lost:
@@ -397,7 +398,7 @@ long watch_queue_set_filter(struct pipe_inode_info *pipe,
 set:
 	pipe_lock(pipe);
 	wfilter = rcu_replace_pointer(wqueue->filter, wfilter,
-				      lockdep_is_held(&pipe->mutex));
+				      lockdep_is_held(&pipe->lock));
 	pipe_unlock(pipe);
 	if (wfilter)
 		kfree_rcu(wfilter, rcu);
