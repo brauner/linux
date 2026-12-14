@@ -1853,8 +1853,12 @@ static int pipe_feed_user(struct pipe_inode_info *pipe, struct splice_desc *sd)
 		if (!len)
 			return 0;
 
-		/* Memory that needed a page fault once likely needs more. */
-		if (likely(!unlocked && !pipe_buf_try_confirm(pipe, buf))) {
+		/*
+		 * No more than PIPE_HOLD_BYTES with the pipe locked. Memory
+		 * that needed a page fault once likely needs more.
+		 */
+		if (likely(!unlocked && sd->num_spliced < PIPE_HOLD_BYTES &&
+			   !pipe_buf_try_confirm(pipe, buf))) {
 			pagefault_disable();
 			copied = copy_page_to_iter(buf->page, buf->offset,
 						   len, sd->u.data);

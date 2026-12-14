@@ -57,6 +57,9 @@ unsigned int pipe_copy_claimed(struct pipe_inode_info *pipe,
 			       struct iov_iter *to, int *error);
 void pipe_wake_writers(struct pipe_inode_info *pipe);
 
+/* What is copied under one lock hold at most: what a default pipe holds. */
+#define PIPE_HOLD_BYTES	(PIPE_DEF_BUFFERS * PAGE_SIZE)
+
 extern const struct pipe_buf_operations anon_pipe_buf_ops;
 
 /* pipe_buf_release_may_sleep(): buffers of write() never sleep there. */

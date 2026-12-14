@@ -1009,10 +1009,11 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 
 			/*
 			 * No page faults and no waiting for the buffer to be
-			 * confirmed with the pipe locked. Memory that needed a
-			 * page fault once likely needs more: don't even try.
+			 * confirmed with the pipe locked, and no more than
+			 * PIPE_HOLD_BYTES. Memory that needed a page fault
+			 * once likely needs more: don't even try.
 			 */
-			if (likely(!rd.unlocked &&
+			if (likely(!rd.unlocked && rd.ret < PIPE_HOLD_BYTES &&
 				   !pipe_buf_try_confirm(pipe, buf))) {
 				pagefault_disable();
 				written = copy_page_to_iter(buf->page,
@@ -1286,6 +1287,18 @@ static noinline int anon_pipe_write_unlocked(struct pipe_write_state *wr,
 	return error;
 }
 
+/*
+ * Does a lock hold that has added no page yet have room for more than
+ * PIPE_HOLD_BYTES of the write?
+ */
+static inline bool anon_pipe_write_exceeds_hold(const struct pipe_inode_info *pipe,
+						unsigned int head,
+						const struct iov_iter *from)
+{
+	return iov_iter_count(from) > PIPE_HOLD_BYTES && head == pipe->head &&
+	       pipe_free_slots(pipe) > PIPE_HOLD_BYTES / PAGE_SIZE;
+}
+
 static ssize_t
 anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 {
@@ -1380,15 +1393,17 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 
 	for (;;) {
 		if (!pipe_full(head, pipe->tail, pipe->max_usage)) {
-			struct page *page;
+			struct page *page = NULL;
 			size_t copied;
 
-			page = anon_pipe_get_page(pipe);
+			if (likely(!anon_pipe_write_exceeds_hold(pipe, head, from)))
+				page = anon_pipe_get_page(pipe);
 			if (unlikely(!page)) {
 				int error;
 
 				/*
-				 * Without a page the write goes on like after a
+				 * Without a page, or with more to copy than a
+				 * lock hold may, the write goes on like after a
 				 * fault. The merged bytes go first again.
 				 */
 				wr.ret -= anon_pipe_write_undo(pipe, head, merged, from);
