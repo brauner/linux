@@ -127,6 +127,7 @@ extern void lockdep_unregister_key(struct lock_class_key *key);
 
 extern void lockdep_init_map_type(struct lockdep_map *lock, const char *name,
 	struct lock_class_key *key, int subclass, u8 inner, u8 outer, u8 lock_type);
+extern void lockdep_set_lock_wait_type(struct lockdep_map *lock, u8 type);
 
 static inline void
 lockdep_init_map_waits(struct lockdep_map *lock, const char *name,
@@ -198,6 +199,26 @@ static inline void lockdep_init_map(struct lockdep_map *lock, const char *name,
  */
 #define lockdep_set_notrack_class(lock) \
 	lockdep_set_class_and_name(lock, &__lockdep_no_track__, #lock)
+
+/**
+ * lockdep_set_wait_type: change the wait type of a given lock
+ * @lock: Lock to mark
+ * @type: Wait type the lock needs to be taken and has while it is held
+ */
+#define lockdep_set_wait_type(lock, type) \
+	lockdep_set_lock_wait_type(&(lock)->dep_map, type)
+
+/**
+ * lockdep_set_nofault: disallow page faults while a given lock is held
+ * @lock: Lock to mark
+ *
+ * A page fault can sleep for as long as userspace wants it to. Mark sleeping
+ * locks that must not be held for that long. Lockdep will complain when
+ * mmap_lock is taken or might_fault() is called while the lock is held. Other
+ * sleeping locks can still be taken under it.
+ */
+#define lockdep_set_nofault(lock) \
+	lockdep_set_wait_type(lock, LD_WAIT_SLEEP)
 
 /*
  * Compare locking classes
@@ -360,6 +381,8 @@ static inline void lockdep_set_selftest_task(struct task_struct *task)
 
 #define lockdep_set_novalidate_class(lock) do { } while (0)
 #define lockdep_set_notrack_class(lock) do { } while (0)
+#define lockdep_set_wait_type(lock, type) do { } while (0)
+#define lockdep_set_nofault(lock) do { } while (0)
 
 /*
  * We don't define lockdep_match_class() and lockdep_match_key() for !LOCKDEP
