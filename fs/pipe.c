@@ -118,8 +118,7 @@ static struct task_struct *pipe_hand_over(struct pipe_inode_info *pipe)
 	struct task_struct *next = NULL;
 	struct wait_queue_entry *turn;
 
-	/* Lockless: a watch queue adds to its pipe without the pipe lock. */
-	if (pipe_is_empty_lockless(pipe))
+	if (pipe_is_empty(pipe))
 		return NULL;
 
 	spin_lock_irq(&pipe->rd_wait.lock);
@@ -715,8 +714,7 @@ static void pipe_read_set_end(struct pipe_read_state *rd)
 {
 	if (rd->unlocked && rd->ret)
 		return;
-	/* Read ->head with a barrier vs post_one_notification() */
-	rd->end = smp_load_acquire(&rd->pipe->head);
+	rd->end = rd->pipe->head;
 	rd->unlocked = true;
 }
 
@@ -877,7 +875,7 @@ static noinline int anon_pipe_read_unlocked(struct pipe_read_state *rd)
 		unsigned int old_tail = tail;
 
 		/* A release may drop the lock: the head is looked at each time. */
-		head = smp_load_acquire(&pipe->head);
+		head = pipe->head;
 		tail = anon_pipe_consume(rd, pipe_buf(pipe, tail), head, tail,
 					 bufs[i].len);
 		/* Only the last buffer of a batch can have data left. */
@@ -945,8 +943,7 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 	 * data for us.
 	 */
 	for (;;) {
-		/* Read ->head with a barrier vs post_one_notification() */
-		unsigned int head = smp_load_acquire(&pipe->head);
+		unsigned int head = pipe->head;
 		unsigned int tail = pipe->tail;
 
 #ifdef CONFIG_WATCH_QUEUE
@@ -1020,8 +1017,7 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 				/* More to do? The pipe may look different now. */
 				if (!rd.total_len)
 					break;
-				/* Read ->head with a barrier vs post_one_notification() */
-				if (pipe_empty(smp_load_acquire(&pipe->head), pipe->tail))
+				if (pipe_is_empty(pipe))
 					break;
 				continue;
 			}
