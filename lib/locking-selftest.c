@@ -2643,6 +2643,161 @@ static void wait_context_tests(void)
 	pr_cont("\n");
 }
 
+/*
+ * A lock marked with lockdep_set_nofault() is a sleeping lock: it can be
+ * taken wherever a mutex can and other sleeping locks can be taken under it.
+ * A lock that needs LD_WAIT_FAULT can't. fault_rwsem stands in for mmap_lock.
+ */
+static struct mutex nofault_mutex, plain_mutex;
+static struct rw_semaphore fault_rwsem;
+
+static void nofault_locks_init(void)
+{
+	/* Forget what earlier tests taught lockdep about these classes. */
+	lockdep_reset_lock(&nofault_mutex.dep_map);
+	lockdep_reset_lock(&plain_mutex.dep_map);
+	lockdep_reset_lock(&fault_rwsem.dep_map);
+
+	mutex_init(&nofault_mutex);
+	lockdep_set_nofault(&nofault_mutex);
+	mutex_init(&plain_mutex);
+	init_rwsem(&fault_rwsem);
+	lockdep_set_wait_type(&fault_rwsem, LD_WAIT_FAULT);
+}
+
+static void nofault_in_mutex(void)
+{
+	nofault_locks_init();
+	mutex_lock(&plain_mutex);
+	mutex_lock(&nofault_mutex);
+	mutex_unlock(&nofault_mutex);
+	mutex_unlock(&plain_mutex);
+}
+
+static void mutex_in_nofault(void)
+{
+	nofault_locks_init();
+	mutex_lock(&nofault_mutex);
+	mutex_lock(&plain_mutex);
+	mutex_unlock(&plain_mutex);
+	mutex_unlock(&nofault_mutex);
+}
+
+static void nofault_in_spinlock(void)
+{
+	nofault_locks_init();
+	spin_lock(&lock_A);
+	mutex_lock(&nofault_mutex);
+	mutex_unlock(&nofault_mutex);
+	spin_unlock(&lock_A);
+}
+
+static void fault_in_mutex(void)
+{
+	nofault_locks_init();
+	mutex_lock(&plain_mutex);
+	down_read(&fault_rwsem);
+	up_read(&fault_rwsem);
+	mutex_unlock(&plain_mutex);
+}
+
+static void fault_in_nofault(void)
+{
+	nofault_locks_init();
+	mutex_lock(&nofault_mutex);
+	down_read(&fault_rwsem);
+	up_read(&fault_rwsem);
+	mutex_unlock(&nofault_mutex);
+}
+
+static void fault_in_mutex_in_nofault(void)
+{
+	nofault_locks_init();
+	mutex_lock(&nofault_mutex);
+	mutex_lock(&plain_mutex);
+	down_read(&fault_rwsem);
+	up_read(&fault_rwsem);
+	mutex_unlock(&plain_mutex);
+	mutex_unlock(&nofault_mutex);
+}
+
+static void fault_in_trylocked_nofault(void)
+{
+	nofault_locks_init();
+	if (mutex_trylock(&nofault_mutex)) {
+		down_read(&fault_rwsem);
+		up_read(&fault_rwsem);
+		mutex_unlock(&nofault_mutex);
+	}
+}
+
+static void fault_trylock_in_nofault(void)
+{
+	nofault_locks_init();
+	mutex_lock(&nofault_mutex);
+	if (down_read_trylock(&fault_rwsem))
+		up_read(&fault_rwsem);
+	mutex_unlock(&nofault_mutex);
+}
+
+static void nofault_after_use(void)
+{
+	nofault_locks_init();
+	/* Register the class before the lock is marked. */
+	mutex_init(&nofault_mutex);
+	mutex_lock(&nofault_mutex);
+	mutex_unlock(&nofault_mutex);
+	lockdep_set_nofault(&nofault_mutex);
+
+	mutex_lock(&nofault_mutex);
+	down_read(&fault_rwsem);
+	up_read(&fault_rwsem);
+	mutex_unlock(&nofault_mutex);
+}
+
+static void nofault_tests(void)
+{
+	printk("  --------------------------------------------------------------------------\n");
+	printk("  | page fault wait type tests |\n");
+	printk("  --------------------------------------------------------------------------\n");
+
+	print_testname("nofault mutex in mutex");
+	dotest(nofault_in_mutex, SUCCESS, LOCKTYPE_MUTEX);
+	pr_cont("\n");
+
+	print_testname("mutex in nofault mutex");
+	dotest(mutex_in_nofault, SUCCESS, LOCKTYPE_MUTEX);
+	pr_cont("\n");
+
+	print_testname("nofault mutex in spinlock");
+	dotest(nofault_in_spinlock, FAILURE, LOCKTYPE_MUTEX);
+	pr_cont("\n");
+
+	print_testname("fault in mutex");
+	dotest(fault_in_mutex, SUCCESS, LOCKTYPE_MUTEX);
+	pr_cont("\n");
+
+	print_testname("fault in nofault mutex");
+	dotest(fault_in_nofault, FAILURE, LOCKTYPE_MUTEX);
+	pr_cont("\n");
+
+	print_testname("fault in mutex in nofault mutex");
+	dotest(fault_in_mutex_in_nofault, FAILURE, LOCKTYPE_MUTEX);
+	pr_cont("\n");
+
+	print_testname("fault in trylocked nofault mutex");
+	dotest(fault_in_trylocked_nofault, FAILURE, LOCKTYPE_MUTEX);
+	pr_cont("\n");
+
+	print_testname("fault trylock in nofault mutex");
+	dotest(fault_trylock_in_nofault, SUCCESS, LOCKTYPE_MUTEX);
+	pr_cont("\n");
+
+	print_testname("fault in mutex marked after use");
+	dotest(nofault_after_use, FAILURE, LOCKTYPE_MUTEX);
+	pr_cont("\n");
+}
+
 static void local_lock_2(void)
 {
 	local_lock(&local_A);	/* IRQ-ON */
@@ -2949,6 +3104,8 @@ void locking_selftest(void)
 	/* Wait context test cases that are specific for RAW_LOCK_NESTING */
 	if (IS_ENABLED(CONFIG_PROVE_RAW_LOCK_NESTING))
 		wait_context_tests();
+
+	nofault_tests();
 
 	local_lock_tests();
 
