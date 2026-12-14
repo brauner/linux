@@ -1729,8 +1729,7 @@ retry:
 			 * managed to process any buffers.  A zero return
 			 * value means EOF, so retry instead.
 			 */
-			pipe_unlock(ipipe);
-			pipe_unlock(opipe);
+			pipe_double_unlock(ipipe, opipe);
 			goto retry;
 		}
 
@@ -1775,8 +1774,7 @@ retry:
 		len -= o_len;
 	} while (len);
 
-	pipe_unlock(ipipe);
-	pipe_unlock(opipe);
+	pipe_double_unlock(ipipe, opipe);
 
 	/*
 	 * If we put data in the output pipe, wakeup any potential readers.
@@ -1854,8 +1852,7 @@ retry:
 			 * linked any buffers. A zero return value means EOF,
 			 * so retry instead.
 			 */
-			pipe_unlock(ipipe);
-			pipe_unlock(opipe);
+			pipe_double_unlock(ipipe, opipe);
 			goto retry;
 		}
 
@@ -1887,8 +1884,7 @@ retry:
 		i_tail++;
 	} while (len);
 
-	pipe_unlock(ipipe);
-	pipe_unlock(opipe);
+	pipe_double_unlock(ipipe, opipe);
 
 	/*
 	 * If we put data in the output pipe, wakeup any potential readers.
