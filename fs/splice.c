@@ -396,6 +396,22 @@ static noinline void splice_release_tail(struct pipe_inode_info *pipe)
 	pipe_lock(pipe);
 }
 
+/*
+ * The end of what one lock hold feeds: PIPE_HOLD_RELEASE buffers from @tail,
+ * up to where the splice ends. The private pipe of a task isn't locked and is
+ * fed in one go.
+ */
+static inline unsigned int splice_feed_end(const struct pipe_inode_info *pipe,
+					   const struct splice_desc *sd,
+					   unsigned int tail)
+{
+	unsigned int nr = pipe_occupancy(sd->end, tail);
+
+	if (pipe->files)
+		nr = min(nr, PIPE_HOLD_RELEASE);
+	return tail + nr;
+}
+
 /**
  * splice_from_pipe_feed - feed available data from a pipe to a file
  * @pipe:	pipe to splice from
@@ -419,8 +435,8 @@ static noinline void splice_release_tail(struct pipe_inode_info *pipe)
 static int splice_from_pipe_feed(struct pipe_inode_info *pipe, struct splice_desc *sd,
 			  splice_actor *actor)
 {
-	unsigned int head = sd->end;
 	unsigned int tail = pipe->tail;
+	unsigned int head = splice_feed_end(pipe, sd, tail);
 	int ret;
 
 	while (!pipe_empty(head, tail)) {
@@ -471,6 +487,19 @@ static int splice_from_pipe_feed(struct pipe_inode_info *pipe, struct splice_des
 
 		if (!sd->total_len)
 			return 0;
+	}
+
+	/*
+	 * More of what the splice takes than one lock hold feeds: let others
+	 * at the pipe before splice_from_pipe_next() looks at it again.
+	 */
+	if (unlikely(!pipe_empty(sd->end, head))) {
+		pipe_unlock(pipe);
+		if (sd->need_wakeup) {
+			wakeup_pipe_writers(pipe);
+			sd->need_wakeup = false;
+		}
+		pipe_lock(pipe);
 	}
 
 	return 1;
@@ -647,6 +676,16 @@ ssize_t splice_from_pipe(struct pipe_inode_info *pipe, struct file *out,
 	return ret;
 }
 
+/*
+ * How many buffers iter_file_splice_write() writes at once: all of the ring, as
+ * a reservation takes slots off ->max_usage, but no more than one lock hold
+ * may walk.
+ */
+static int splice_write_batch(const struct pipe_inode_info *pipe)
+{
+	return min(READ_ONCE(pipe->ring_size), PIPE_HOLD_BUFS);
+}
+
 /**
  * iter_file_splice_write - splice data from a pipe to a file
  * @pipe:	pipe info
@@ -671,8 +710,7 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 		.pos = *ppos,
 		.u.file = out,
 	};
-	/* All of the ring: a reservation takes slots off ->max_usage. */
-	int nbufs = READ_ONCE(pipe->ring_size);
+	int nbufs = splice_write_batch(pipe);
 	struct bio_vec *array;
 	ssize_t ret;
 
@@ -744,8 +782,8 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 		else if (ret == -ENODATA)
 			ret = 0;
 		/* A pipe that grew gets a vector to match for the next batch. */
-		if (unlikely(nbufs < READ_ONCE(pipe->ring_size))) {
-			int size = READ_ONCE(pipe->ring_size);
+		if (unlikely(nbufs < splice_write_batch(pipe))) {
+			int size = splice_write_batch(pipe);
 			struct bio_vec *bigger = kzalloc_objs(struct bio_vec, size);
 
 			if (bigger) {
@@ -1961,7 +1999,10 @@ static ssize_t vmsplice_to_pipe(struct file *file, struct iov_iter *iter,
 	if (want <= ARRAY_SIZE(stack))
 		vmsplice_get_pages(iter, bvec, want, &nr, true);
 	if (nr < want) {
-		/* Still @want slots: nothing changed under the lock. */
+		/*
+		 * Nothing changed under the lock: @want slots, or as many as
+		 * a reservation takes.
+		 */
 		reserved = pipe_reserve(pipe, want);
 		pipe_unlock(pipe);
 
@@ -2163,6 +2204,8 @@ static int splice_pipe_to_pipe(struct pipe_inode_info *ipipe,
 	int ret = 0;
 	bool input_wakeup = false;
 
+	/* Both pipes stay locked for all of it: no more than this per call. */
+	len = min_t(size_t, len, PIPE_HOLD_BUFS * PAGE_SIZE);
 
 retry:
 	ret = ipipe_prep(ipipe, flags);
@@ -2284,6 +2327,8 @@ static ssize_t link_pipe(struct pipe_inode_info *ipipe,
 	unsigned int i_tail, o_tail;
 	ssize_t ret = 0;
 
+	/* Both pipes stay locked for all of it: no more than this per call. */
+	len = min_t(size_t, len, PIPE_HOLD_BUFS * PAGE_SIZE);
 retry:
 	ret = ipipe_prep(ipipe, flags);
 	if (ret)

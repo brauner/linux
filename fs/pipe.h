@@ -59,6 +59,9 @@ void pipe_wake_writers(struct pipe_inode_info *pipe);
 
 /* What is copied under one lock hold at most: what a default pipe holds. */
 #define PIPE_HOLD_BYTES	(PIPE_DEF_BUFFERS * PAGE_SIZE)
+/* How many buffers one lock hold walks at most, and how many it releases. */
+#define PIPE_HOLD_BUFS		256
+#define PIPE_HOLD_RELEASE	32
 
 extern const struct pipe_buf_operations anon_pipe_buf_ops;
 

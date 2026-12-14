@@ -375,8 +375,10 @@ static unsigned int pipe_free_slots(const struct pipe_inode_info *pipe)
 	return usage < pipe->max_usage ? pipe->max_usage - usage : 0;
 }
 
+/* What is reserved is filled under one lock hold: PIPE_HOLD_BUFS slots at most. */
 static unsigned int __pipe_reserve(struct pipe_inode_info *pipe, unsigned int nr)
 {
+	nr = min(nr, PIPE_HOLD_BUFS);
 	pipe->reserved += nr;
 	WRITE_ONCE(pipe->max_usage, pipe->max_usage - nr);
 	return nr;
