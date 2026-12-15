@@ -1613,12 +1613,14 @@ static int ipipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
 
 /*
  * Wait for data in @ipipe and for room in @opipe if we can and lock both
- * pipes. Returns 0 with both pipes locked or an appropriate error with
- * neither.
+ * pipes. Room found with the lock of @opipe held counts as sleeping for it
+ * until both pipes are locked. Returns 0 with both pipes locked or an
+ * appropriate error with neither.
  */
 static int splice_lock_pipes(struct pipe_inode_info *ipipe,
 			     struct pipe_inode_info *opipe, unsigned int flags)
 {
+	bool counted = false;
 	int ret;
 
 	/*
@@ -1634,6 +1636,10 @@ static int splice_lock_pipes(struct pipe_inode_info *ipipe,
 	if (pipe_is_full_lockless(opipe)) {
 		pipe_lock(opipe);
 		ret = wait_for_space(opipe, flags);
+		if (!ret) {
+			opipe->space_waiters++;
+			counted = true;
+		}
 		pipe_unlock(opipe);
 		if (ret)
 			return ret;
@@ -1645,6 +1651,8 @@ static int splice_lock_pipes(struct pipe_inode_info *ipipe,
 	 * could deadlock (one doing tee from A -> B, the other from B -> A).
 	 */
 	pipe_double_lock(ipipe, opipe);
+	if (counted)
+		opipe->space_waiters--;
 	return 0;
 }
 
