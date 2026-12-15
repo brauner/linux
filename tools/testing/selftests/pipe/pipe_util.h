@@ -33,6 +33,12 @@ static void __attribute__((constructor)) init_page_size(void)
 	page_size = sysconf(_SC_PAGESIZE);
 }
 
+/* As many rounds as move the data that @nr rounds move with 4 KiB pages. */
+static inline int page_rounds(int nr)
+{
+	return nr * 4096UL / page_size;
+}
+
 static inline long long now_ms(void)
 {
 	struct timespec ts;
