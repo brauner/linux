@@ -1101,6 +1101,15 @@ static inline bool pipe_writable(const struct pipe_inode_info *pipe)
 	return !pipe_is_full_lockless(pipe) || !READ_ONCE(pipe->readers);
 }
 
+struct pipe_write_state {
+	struct pipe_inode_info *pipe;
+	struct file *filp;
+	struct iov_iter *from;
+	ssize_t ret;		/* what it has written, or an error */
+	bool was_empty;		/* the pipe was empty when it took the lock */
+	bool wake_next_writer;	/* it was woken up exclusively */
+};
+
 /* A write to a pipe without readers: SIGPIPE unless the caller opted out. */
 static bool anon_pipe_no_readers(const struct pipe_inode_info *pipe,
 				 const struct kiocb *iocb)
@@ -1130,12 +1139,14 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct file *filp = iocb->ki_filp;
 	struct pipe_inode_info *pipe = filp->private_data;
+	struct pipe_write_state wr = {
+		.pipe	= pipe,
+		.filp	= filp,
+		.from	= from,
+	};
 	unsigned int head;
-	ssize_t ret = 0;
 	size_t total_len = iov_iter_count(from);
 	ssize_t chars;
-	bool was_empty = false;
-	bool wake_next_writer = false;
 
 	/*
 	 * Reject writing to watch queue pipes before the point where we lock
@@ -1166,7 +1177,7 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	 * goes away while we copy doesn't cut short a write there is space for.
 	 */
 	if (anon_pipe_no_readers(pipe, iocb)) {
-		ret = -EPIPE;
+		wr.ret = -EPIPE;
 		goto out;
 	}
 
@@ -1178,25 +1189,25 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	 * page-aligns the rest of the writes for large writes
 	 * spanning multiple pages.
 	 */
-	was_empty = pipe_empty(head, pipe->tail);
+	wr.was_empty = pipe_empty(head, pipe->tail);
 	chars = total_len & (PAGE_SIZE-1);
-	if (chars && !was_empty) {
+	if (chars && !wr.was_empty) {
 		struct pipe_buffer *buf = pipe_buf(pipe, head - 1);
 		int offset = buf->offset + buf->len;
 
 		if ((buf->flags & PIPE_BUF_FLAG_CAN_MERGE) &&
 		    offset + chars <= PAGE_SIZE) {
-			ret = pipe_buf_confirm(pipe, buf);
-			if (ret)
+			wr.ret = pipe_buf_confirm(pipe, buf);
+			if (wr.ret)
 				goto out;
 
-			ret = copy_page_from_iter(buf->page, offset, chars, from);
-			if (unlikely(ret < chars)) {
-				ret = -EFAULT;
+			wr.ret = copy_page_from_iter(buf->page, offset, chars, from);
+			if (unlikely(wr.ret < chars)) {
+				wr.ret = -EFAULT;
 				goto out;
 			}
 
-			buf->len += ret;
+			buf->len += wr.ret;
 			if (!iov_iter_count(from))
 				goto out;
 		}
@@ -1210,8 +1221,8 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 
 			page = anon_pipe_get_page(pipe);
 			if (unlikely(!page)) {
-				if (!ret)
-					ret = -ENOMEM;
+				if (!wr.ret)
+					wr.ret = -ENOMEM;
 				break;
 			}
 
@@ -1219,14 +1230,14 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 			copied = copy_page_from_iter(page, 0, len, from);
 			if (unlikely(copied < PAGE_SIZE && iov_iter_count(from))) {
 				anon_pipe_put_page(pipe, page);
-				if (!ret)
-					ret = -EFAULT;
+				if (!wr.ret)
+					wr.ret = -EFAULT;
 				break;
 			}
 
 			anon_pipe_buf_init(pipe_buf(pipe, head), filp, page, copied);
 			head++;
-			ret += copied;
+			wr.ret += copied;
 
 			if (!iov_iter_count(from))
 				break;
@@ -1241,13 +1252,13 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		if ((filp->f_flags & O_NONBLOCK) ||
 		    (iocb->ki_flags & IOCB_NOWAIT)) {
 			pipe_set_nospace(pipe);
-			if (!ret)
-				ret = -EAGAIN;
+			if (!wr.ret)
+				wr.ret = -EAGAIN;
 			break;
 		}
 		if (signal_pending(current)) {
-			if (!ret)
-				ret = -ERESTARTSYS;
+			if (!wr.ret)
+				wr.ret = -ERESTARTSYS;
 			break;
 		}
 
@@ -1259,7 +1270,7 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		 */
 		pipe->space_waiters++;
 		__pipe_unlock(pipe);
-		if (was_empty)
+		if (wr.was_empty)
 			wake_up_interruptible_sync_poll(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
 		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
 		wait_event_interruptible_exclusive(pipe->wr_wait, pipe_writable(pipe));
@@ -1267,11 +1278,11 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		anon_pipe_prefill_and_lock(pipe, iov_iter_count(from));
 		pipe->space_waiters--;
 		head = pipe->head;
-		was_empty = pipe_empty(head, pipe->tail);
-		wake_next_writer = true;
+		wr.was_empty = pipe_empty(head, pipe->tail);
+		wr.wake_next_writer = true;
 		if (anon_pipe_no_readers(pipe, iocb)) {
-			if (!ret)
-				ret = -EPIPE;
+			if (!wr.ret)
+				wr.ret = -EPIPE;
 			break;
 		}
 	}
@@ -1280,7 +1291,7 @@ out:
 	if (head != pipe->head)
 		pipe->head = head;
 	if (pipe_is_full(pipe))
-		wake_next_writer = false;
+		wr.wake_next_writer = false;
 	anon_pipe_trim_and_unlock(pipe);
 
 	/*
@@ -1294,12 +1305,12 @@ out:
 	 *
 	 * PIPE_PSEUDO_EDGETRIGGER enables per-write wakeups, see pipe_poll()
 	 */
-	if (was_empty || test_bit(PIPE_PSEUDO_EDGETRIGGER, &pipe->flags))
+	if (wr.was_empty || test_bit(PIPE_PSEUDO_EDGETRIGGER, &pipe->flags))
 		wake_up_interruptible_sync_poll(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
 	kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
-	if (wake_next_writer)
+	if (wr.wake_next_writer)
 		wake_up_interruptible_sync_poll(&pipe->wr_wait, EPOLLOUT | EPOLLWRNORM);
-	return ret;
+	return wr.ret;
 }
 
 static ssize_t
