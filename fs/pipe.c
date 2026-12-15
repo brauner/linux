@@ -106,6 +106,8 @@ EXPORT_SYMBOL(pipe_lock);
  */
 enum pipe_wake {
 	PIPE_WAKE_WRITERS	= BIT(0),	/* everyone on wr_wait */
+	PIPE_WAKE_SPACE		= BIT(1),	/* wr_wait: there is space */
+	PIPE_WAKE_SPACE_SIGIO	= BIT(2),	/* SIGIO for the writers */
 };
 
 static noinline void __pipe_unlock_wake(struct pipe_inode_info *pipe)
@@ -117,6 +119,10 @@ static noinline void __pipe_unlock_wake(struct pipe_inode_info *pipe)
 
 	if (wake & PIPE_WAKE_WRITERS)
 		wake_up_all(&pipe->wr_wait);
+	if (wake & PIPE_WAKE_SPACE)
+		wake_up_interruptible_poll(&pipe->wr_wait, EPOLLOUT | EPOLLWRNORM);
+	if (wake & PIPE_WAKE_SPACE_SIGIO)
+		kill_fasync(&pipe->fasync_writers, SIGIO, POLL_OUT);
 }
 
 /* pipe_unlock() for a pipe that has files. */
@@ -344,6 +350,59 @@ void pipe_unreserve(struct pipe_inode_info *pipe, unsigned int nr)
 	}
 }
 
+/* Someone found no space in @pipe and doesn't sleep for it. */
+void pipe_set_nospace(struct pipe_inode_info *pipe)
+{
+	/* One word: whoever sees PIPE_NOSPACE sees PIPE_ASYNC_NOSPACE too. */
+	if (READ_ONCE(pipe->fasync_writers))
+		set_bit(PIPE_ASYNC_NOSPACE, &pipe->flags);
+	set_bit(PIPE_NOSPACE, &pipe->flags);
+}
+
+/*
+ * Room has appeared in @pipe, which is locked: clear the marks. Returns
+ * those of PIPE_NOSPACE and PIPE_ASYNC_NOSPACE that were set.
+ */
+static unsigned long pipe_clear_nospace(struct pipe_inode_info *pipe)
+{
+	const unsigned long marks = BIT(PIPE_NOSPACE) | BIT(PIPE_ASYNC_NOSPACE);
+
+	/* Pairs with the smp_mb__after_atomic() in pipe_poll_writable(). */
+	smp_mb();
+	if (likely(!(READ_ONCE(pipe->flags) & marks)))
+		return 0;
+	return set_mask_bits(&pipe->flags, marks, 0) & marks;
+}
+
+/*
+ * After pipe_unreserve() and adding what was read, in the same lock hold:
+ * tell those who were kept out if @pipe has space now. They are woken once
+ * the pipe is unlocked.
+ */
+void pipe_end_reserve(struct pipe_inode_info *pipe)
+{
+	unsigned long marks;
+
+	if (pipe_is_full(pipe))
+		return;
+	marks = pipe_clear_nospace(pipe);
+	if (marks & BIT(PIPE_NOSPACE))
+		pipe->wake_pending |= PIPE_WAKE_SPACE;
+	if (marks & BIT(PIPE_ASYNC_NOSPACE))
+		pipe->wake_pending |= PIPE_WAKE_SPACE_SIGIO;
+}
+
+/*
+ * A reader has taken a buffer out of @pipe, which is locked and was full: do
+ * the writers have to hear of it? A read sends SIGIO to them anyway.
+ */
+static bool pipe_read_made_space(struct pipe_inode_info *pipe)
+{
+	if (likely(!pipe->reserved))
+		return true;
+	return pipe_clear_nospace(pipe);
+}
+
 static inline unsigned int pipe_update_tail(struct pipe_inode_info *pipe,
 					    struct pipe_buffer *buf,
 					    unsigned int tail)
@@ -466,8 +525,11 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 			}
 
 			if (!buf->len) {
-				wake_writer |= pipe_full(head, tail, pipe->max_usage);
+				bool was_full = pipe_full(head, tail, pipe->max_usage);
+
 				tail = pipe_update_tail(pipe, buf, tail);
+				if (was_full && pipe_read_made_space(pipe))
+					wake_writer = true;
 			}
 			total_len -= chars;
 			if (!total_len)
@@ -663,6 +725,7 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 		/* Wait for buffer space to become available. */
 		if ((filp->f_flags & O_NONBLOCK) ||
 		    (iocb->ki_flags & IOCB_NOWAIT)) {
+			pipe_set_nospace(pipe);
 			if (!ret)
 				ret = -EAGAIN;
 			break;
@@ -773,6 +836,24 @@ static long pipe_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	}
 }
 
+/*
+ * Is @pipe writable, for poll()? If not, leave the marks and look again. We
+ * are on pipe->wr_wait by now.
+ */
+static bool pipe_poll_writable(struct pipe_inode_info *pipe,
+			       union pipe_index idx, poll_table *wait)
+{
+	if (!pipe_full(idx.head, idx.tail, READ_ONCE(pipe->max_usage)))
+		return true;
+	if (!(poll_requested_events(wait) & (EPOLLOUT | EPOLLWRNORM)))
+		return false;
+
+	pipe_set_nospace(pipe);
+	/* Race breaker. Pairs with the smp_mb() in pipe_clear_nospace(). */
+	smp_mb__after_atomic();
+	return !pipe_is_full_lockless(pipe);
+}
+
 static __poll_t
 pipe_poll(struct file *filp, poll_table *wait)
 {
@@ -820,7 +901,7 @@ pipe_poll(struct file *filp, poll_table *wait)
 	}
 
 	if (filp->f_mode & FMODE_WRITE) {
-		if (!pipe_full(idx.head, idx.tail, READ_ONCE(pipe->max_usage)))
+		if (pipe_poll_writable(pipe, idx, wait))
 			mask |= EPOLLOUT | EPOLLWRNORM;
 		/*
 		 * Most Unices do not set EPOLLERR for FIFOs but on Linux they
@@ -1583,8 +1664,14 @@ static int pipe_shrink_wait(struct pipe_inode_info *pipe, unsigned int arg,
 	unsigned int usage;
 	int ret;
 
-	if (!nr_slots || pipe_has_watch_queue(pipe) || nonblock)
+	if (!nr_slots || pipe_has_watch_queue(pipe))
 		return 0;
+	if (nonblock) {
+		if (pipe->reserved &&
+		    nr_slots < pipe_buf_usage(pipe) + pipe->reserved)
+			pipe_set_nospace(pipe);
+		return 0;
+	}
 
 	for (;;) {
 		usage = pipe_buf_usage(pipe);
