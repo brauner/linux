@@ -104,8 +104,8 @@ void pipe_wake_writers(struct pipe_inode_info *pipe);
 
 /* What is copied under one lock hold at most, on every page size. */
 #define PIPE_HOLD_BYTES	SZ_64K
-
-/* How many slots a reservation takes at most. */
+/* How many buffers one lock hold walks at most, and how many it releases. */
 #define PIPE_HOLD_BUFS		256
+#define PIPE_HOLD_RELEASE	32
 
 #endif /* _FS_PIPE_H */

@@ -2528,6 +2528,8 @@ static int pipe_shrink_wait(struct pipe_inode_info *pipe, unsigned int arg,
 		usage = pipe_buf_usage(pipe);
 		/* A tail that is kept for someone has no buffers of its own. */
 		claimed = pipe->claimed == PIPE_CLAIM_HANDOFF ? 0 : pipe->claimed;
+		/* A claim still counts what its consumer has taken out since. */
+		claimed = min(claimed, usage);
 		/* It fits as it is or it wouldn't fit without them either. */
 		if (nr_slots >= usage + pipe->reserved ||
 		    nr_slots < usage - claimed)
