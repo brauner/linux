@@ -83,12 +83,14 @@ struct anon_pipe_prealloc {
  * PIPE_RESERVE_WAITERS: a resize waits for a reservation to be given back
  * PIPE_NOSPACE: someone was told that there is no space
  * PIPE_ASYNC_NOSPACE: the same, and the write end wants SIGIO
+ * PIPE_CLAIM_WAITERS: someone was turned away by a claim
  */
 enum pipe_flags {
 	PIPE_PSEUDO_EDGETRIGGER,
 	PIPE_RESERVE_WAITERS,
 	PIPE_NOSPACE,
 	PIPE_ASYNC_NOSPACE,
+	PIPE_CLAIM_WAITERS,
 };
 
 /**
@@ -106,6 +108,7 @@ enum pipe_flags {
  *	@readers: number of current readers of this pipe
  *	@writers: number of current writers of this pipe
  *	@files: number of struct file referring this pipe (protected by ->i_lock)
+ *	@claimed: number of buffers at the tail that a consumer has claimed
  *	@reserved: number of free slots that are reserved
  *	@space_waiters: number of tasks that sleep for space
  *	@wake_pending: wakeups to perform when the pipe is unlocked
@@ -130,6 +133,7 @@ struct pipe_inode_info {
 	unsigned int readers;
 	unsigned int writers;
 	unsigned int files;
+	unsigned int claimed;
 	unsigned int reserved;
 	unsigned int space_waiters;
 	unsigned int r_counter;
@@ -348,6 +352,8 @@ void pipe_unlock(struct pipe_inode_info *);
 /* Wait for a pipe to be readable/writable while dropping the pipe lock */
 void pipe_wait_readable(struct pipe_inode_info *);
 void pipe_wait_writable(struct pipe_inode_info *);
+
+int __must_check pipe_wait_unclaimed(struct pipe_inode_info *pipe, bool nonblock);
 
 struct pipe_inode_info *alloc_pipe_info(void);
 void free_pipe_info(struct pipe_inode_info *);
