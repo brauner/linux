@@ -749,9 +749,9 @@ static void pipe_read_set_end(struct pipe_read_state *rd)
 }
 
 /*
- * Claim the confirmed buffer at the tail of @pipe, which is locked, and those
- * behind it that @total reaches, up to @head. Copy them to @bufs, the last one
- * cut to what @total takes of it, and return how many.
+ * Claim the buffer at the tail of @pipe, which is locked, and those behind it
+ * that @total reaches, up to @head. Copy them to @bufs, the last one cut to
+ * what @total takes of it, and return how many.
  */
 unsigned int pipe_claim_tail(struct pipe_inode_info *pipe, size_t total,
 			     unsigned int head, struct pipe_buffer *bufs)
@@ -771,24 +771,33 @@ unsigned int pipe_claim_tail(struct pipe_inode_info *pipe, size_t total,
 		    pipe_empty(head, tail + n))
 			break;
 		buf = pipe_buf(pipe, tail + n);
-		if (!buf->len || (buf->flags & PIPE_BUF_FLAG_PACKET) ||
-		    pipe_buf_confirm(pipe, buf))
+		if (!buf->len || (buf->flags & PIPE_BUF_FLAG_PACKET))
 			break;
 	}
 	pipe_claim(pipe, n);
 	return n;
 }
 
-/* Returns how many of the @nr buffers in @bufs were copied to @to in full. */
-unsigned int pipe_copy_claimed(const struct pipe_buffer *bufs, unsigned int nr,
-			       struct iov_iter *to)
+/*
+ * Confirm the @nr claimed buffers in @bufs and copy them to @to. Returns how
+ * many were copied in full and in @error why not all of them.
+ */
+unsigned int pipe_copy_claimed(struct pipe_inode_info *pipe,
+			       struct pipe_buffer *bufs, unsigned int nr,
+			       struct iov_iter *to, int *error)
 {
 	unsigned int i;
 
+	*error = 0;
 	for (i = 0; i < nr; i++) {
-		if (copy_page_to_iter(bufs[i].page, bufs[i].offset,
-				      bufs[i].len, to) < bufs[i].len)
+		*error = pipe_buf_confirm(pipe, &bufs[i]);
+		if (*error)
 			break;
+		if (copy_page_to_iter(bufs[i].page, bufs[i].offset,
+				      bufs[i].len, to) < bufs[i].len) {
+			*error = -EFAULT;
+			break;
+		}
 	}
 	return i;
 }
@@ -848,12 +857,16 @@ anon_pipe_consume(struct pipe_read_state *rd, struct pipe_buffer *buf,
 	return tail;
 }
 
-/* Copy a batch to memory that needs page faults, without the pipe lock. */
+/*
+ * Copy a batch without the pipe lock: to memory that needs page faults, or
+ * buffers that have to wait to be confirmed.
+ */
 static noinline int anon_pipe_read_unlocked(struct pipe_read_state *rd)
 {
 	struct pipe_buffer bufs[PIPE_DEF_BUFFERS] __uninitialized;
 	struct pipe_inode_info *pipe = rd->pipe;
 	unsigned int head, tail, copied, nr, i;
+	int error;
 
 	pipe_read_set_end(rd);
 	head = pipe_end(pipe, rd->end);
@@ -864,7 +877,7 @@ static noinline int anon_pipe_read_unlocked(struct pipe_read_state *rd)
 	}
 	nr = pipe_claim_tail(pipe, rd->total_len, head, bufs);
 	pipe_read_unlock(rd);
-	copied = pipe_copy_claimed(bufs, nr, rd->to);
+	copied = pipe_copy_claimed(pipe, bufs, nr, rd->to, &error);
 	__pipe_lock(pipe);
 
 	/* Writers may have added to what may be a new ring. */
@@ -880,7 +893,7 @@ static noinline int anon_pipe_read_unlocked(struct pipe_read_state *rd)
 			break;
 	}
 	pipe_unclaim(pipe);
-	return copied < nr ? -EFAULT : 0;
+	return error;
 }
 
 #ifdef CONFIG_WATCH_QUEUE
@@ -990,18 +1003,13 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 				chars = rd.total_len;
 			}
 
-			error = pipe_buf_confirm(pipe, buf);
-			if (error) {
-				if (!rd.ret)
-					rd.ret = error;
-				break;
-			}
-
 			/*
-			 * No page faults with the pipe locked. Memory that
-			 * needed one once likely needs more: don't even try.
+			 * No page faults and no waiting for the buffer to be
+			 * confirmed with the pipe locked. Memory that needed a
+			 * page fault once likely needs more: don't even try.
 			 */
-			if (likely(!rd.unlocked))
+			if (likely(!rd.unlocked &&
+				   !pipe_buf_try_confirm(pipe, buf)))
 				written = pipe_buf_copy_nofault(buf, chars, to);
 			if (unlikely(written < chars)) {
 				/* This buffer and more without the pipe lock. */
