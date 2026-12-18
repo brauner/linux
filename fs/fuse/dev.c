@@ -1892,66 +1892,50 @@ static ssize_t fuse_dev_splice_write(struct pipe_inode_info *pipe,
 {
 	unsigned int head, tail, count;
 	unsigned nbuf;
-	unsigned idx;
 	struct pipe_buffer *bufs;
 	struct fuse_copy_state cs;
 	struct fuse_dev *fud = __fuse_get_dev(out);
-	size_t rem;
 	ssize_t ret;
 
 	if (!fud)
 		return -EPERM;
 
-	pipe_lock(pipe);
-
-	head = pipe->head;
-	tail = pipe->tail;
-	count = pipe_occupancy(head, tail);
-
+	/* For what is in the pipe now, allocated without the pipe lock. */
+	count = pipe_buf_usage_lockless(pipe);
 	bufs = kvmalloc_objs(struct pipe_buffer, count);
-	if (!bufs) {
+
+	for (;;) {
+		pipe_lock(pipe);
+
+		/* This doesn't wait for data but someone may still be at the tail. */
+		ret = pipe_wait_unclaimed(pipe, flags & SPLICE_F_NONBLOCK);
+		if (ret)
+			goto out_unlocked;
+
+		head = pipe->head;
+		tail = pipe->tail;
+		if (bufs && pipe_occupancy(head, tail) <= count)
+			break;
+
+		/* It filled up meanwhile: a bigger one, and look again. */
+		count = pipe_occupancy(head, tail);
 		pipe_unlock(pipe);
-		return -ENOMEM;
+		kvfree(bufs);
+		bufs = kvmalloc_objs(struct pipe_buffer, count);
+		if (!bufs)
+			return -ENOMEM;
 	}
 
-	nbuf = 0;
-	rem = 0;
-	for (idx = tail; !pipe_empty(head, idx) && rem < len; idx++)
-		rem += pipe_buf(pipe, idx)->len;
-
-	ret = -EINVAL;
-	if (rem < len)
-		goto out_free;
-
-	rem = len;
-	while (rem) {
-		struct pipe_buffer *ibuf;
-		struct pipe_buffer *obuf;
-
-		if (WARN_ON(nbuf >= count || pipe_empty(head, tail)))
-			goto out_free;
-
-		ibuf = pipe_buf(pipe, tail);
-		obuf = &bufs[nbuf];
-
-		if (rem >= ibuf->len) {
-			*obuf = *ibuf;
-			ibuf->ops = NULL;
-			tail++;
-			pipe->tail = tail;
-		} else {
-			if (!pipe_buf_get(pipe, ibuf))
-				goto out_free;
-
-			*obuf = *ibuf;
-			obuf->len = rem;
-			ibuf->offset += obuf->len;
-			ibuf->len -= obuf->len;
-		}
-		nbuf++;
-		rem -= obuf->len;
-	}
+	/*
+	 * The reply is taken as a whole. Nobody else gets the buffers that
+	 * hold it while they are looked at and written out without the pipe
+	 * lock.
+	 */
+	nbuf = pipe_claim_bytes(pipe, len, bufs);
 	pipe_unlock(pipe);
+	ret = -EINVAL;
+	if (!nbuf)
+		goto out_unlocked;
 
 	fuse_copy_init(&cs, false, NULL);
 	cs.pipebufs = bufs;
@@ -1960,16 +1944,9 @@ static ssize_t fuse_dev_splice_write(struct pipe_inode_info *pipe,
 
 	ret = fuse_dev_do_write(fud, &cs, len);
 
-	pipe_lock(pipe);
-out_free:
-	for (idx = 0; idx < nbuf; idx++) {
-		struct pipe_buffer *buf = &bufs[idx];
-
-		if (buf->ops)
-			pipe_buf_release(pipe, buf);
-	}
-	pipe_unlock(pipe);
-
+	/* The reply is used up even if writing it failed. */
+	pipe_consume_claimed(pipe, len);
+out_unlocked:
 	kvfree(bufs);
 	return ret;
 }

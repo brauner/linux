@@ -100,7 +100,7 @@ static bool post_one_notification(struct watch_queue *wqueue,
 	unsigned int head, tail, note, offset, len, nr_notes;
 	bool done = false;
 
-	spin_lock_irq(&pipe->rd_wait.lock);
+	spin_lock(&pipe->lock);
 
 	head = pipe->head;
 	tail = pipe->tail;
@@ -128,19 +128,20 @@ static bool post_one_notification(struct watch_queue *wqueue,
 	buf->offset = offset;
 	buf->len = len;
 	buf->flags = PIPE_BUF_FLAG_WHOLE;
-	smp_store_release(&pipe->head, head + 1); /* vs pipe_read() */
+	pipe->head = head + 1;
 
 	if (!test_and_clear_bit(note, wqueue->notes_bitmap)) {
-		spin_unlock_irq(&pipe->rd_wait.lock);
+		spin_unlock(&pipe->lock);
 		BUG();
 	}
-	wake_up_interruptible_sync_poll_locked(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
 	done = true;
 
 out:
-	spin_unlock_irq(&pipe->rd_wait.lock);
-	if (done)
+	spin_unlock(&pipe->lock);
+	if (done) {
+		wake_up_interruptible_sync_poll(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
 		kill_fasync(&pipe->fasync_readers, SIGIO, POLL_IN);
+	}
 	return done;
 
 lost:
@@ -237,12 +238,14 @@ long watch_queue_set_size(struct pipe_inode_info *pipe, unsigned int nr_notes)
 	struct watch_queue *wqueue = pipe->watch_queue;
 	struct page **pages;
 	unsigned long *bitmap;
+	struct pipe_buffer *bufs;
 	unsigned long user_bufs;
 	int ret, i, nr_pages;
 
 	if (!wqueue)
 		return -ENODEV;
-	if (wqueue->notes)
+	/* Looked at again with the pipe locked. */
+	if (READ_ONCE(wqueue->notes))
 		return -EBUSY;
 
 	if (nr_notes < 1 ||
@@ -251,6 +254,30 @@ long watch_queue_set_size(struct pipe_inode_info *pipe, unsigned int nr_notes)
 
 	nr_pages = (nr_notes + WATCH_QUEUE_NOTES_PER_PAGE - 1);
 	nr_pages /= WATCH_QUEUE_NOTES_PER_PAGE;
+	nr_notes = nr_pages * WATCH_QUEUE_NOTES_PER_PAGE;
+
+	/* Allocated without the pipe lock; a failure counts after the checks. */
+	bufs = pipe_alloc_ring(roundup_pow_of_two(nr_notes));
+	bitmap = bitmap_alloc(nr_notes, GFP_KERNEL);
+	pages = kzalloc_objs(struct page *, nr_pages);
+	for (i = 0; pages && i < nr_pages; i++) {
+		pages[i] = alloc_page(GFP_KERNEL);
+		if (!pages[i]) {
+			while (--i >= 0)
+				__free_page(pages[i]);
+			kfree(pages);
+			pages = NULL;
+			break;
+		}
+		pages[i]->private = i * WATCH_QUEUE_NOTES_PER_PAGE;
+	}
+
+	pipe_lock(pipe);
+
+	ret = -EBUSY;
+	if (wqueue->notes)
+		goto out_unlock;
+
 	user_bufs = account_pipe_buffers(pipe->user, pipe->nr_accounted, nr_pages);
 
 	if (nr_pages > pipe->max_usage &&
@@ -261,8 +288,10 @@ long watch_queue_set_size(struct pipe_inode_info *pipe, unsigned int nr_notes)
 		goto error;
 	}
 
-	nr_notes = nr_pages * WATCH_QUEUE_NOTES_PER_PAGE;
-	ret = pipe_resize_ring(pipe, roundup_pow_of_two(nr_notes));
+	ret = -ENOMEM;
+	if (!bufs || !bitmap || !pages)
+		goto error;
+	ret = pipe_resize_ring(pipe, roundup_pow_of_two(nr_notes), &bufs);
 	if (ret < 0)
 		goto error;
 
@@ -275,36 +304,26 @@ long watch_queue_set_size(struct pipe_inode_info *pipe, unsigned int nr_notes)
 	pipe->max_usage = nr_pages;
 	pipe->nr_accounted = nr_pages;
 
-	ret = -ENOMEM;
-	pages = kzalloc_objs(struct page *, nr_pages);
-	if (!pages)
-		goto error;
-
-	for (i = 0; i < nr_pages; i++) {
-		pages[i] = alloc_page(GFP_KERNEL);
-		if (!pages[i])
-			goto error_p;
-		pages[i]->private = i * WATCH_QUEUE_NOTES_PER_PAGE;
-	}
-
-	bitmap = bitmap_alloc(nr_notes, GFP_KERNEL);
-	if (!bitmap)
-		goto error_p;
-
 	bitmap_fill(bitmap, nr_notes);
 	wqueue->notes = pages;
 	wqueue->notes_bitmap = bitmap;
 	wqueue->nr_pages = nr_pages;
 	/* Pairs with the smp_load_acquire() in post_one_notification(). */
 	smp_store_release(&wqueue->nr_notes, nr_notes);
-	return 0;
+	pages = NULL;
+	bitmap = NULL;
+	goto out_unlock;
 
-error_p:
-	while (--i >= 0)
-		__free_page(pages[i]);
-	kfree(pages);
 error:
 	(void) account_pipe_buffers(pipe->user, nr_pages, pipe->nr_accounted);
+out_unlock:
+	pipe_unlock(pipe);
+	/* The old ring, or what wasn't used. */
+	kfree(bufs);
+	bitmap_free(bitmap);
+	for (i = 0; pages && i < nr_pages; i++)
+		__free_page(pages[i]);
+	kfree(pages);
 	return ret;
 }
 
@@ -379,7 +398,7 @@ long watch_queue_set_filter(struct pipe_inode_info *pipe,
 set:
 	pipe_lock(pipe);
 	wfilter = rcu_replace_pointer(wqueue->filter, wfilter,
-				      lockdep_is_held(&pipe->mutex));
+				      lockdep_is_held(&pipe->lock));
 	pipe_unlock(pipe);
 	if (wfilter)
 		kfree_rcu(wfilter, rcu);

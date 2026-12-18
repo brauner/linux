@@ -38,34 +38,21 @@
 #include <linux/sched/signal.h>
 
 #include "internal.h"
-
-/*
- * Splice doesn't support FMODE_NOWAIT. Since pipes may set this flag to
- * indicate they support non-blocking reads or writes, we must clear it
- * here if set to avoid blocking other users of this pipe if splice is
- * being done on it.
- */
-static noinline void pipe_clear_nowait(struct file *file)
-{
-	fmode_t fmode = READ_ONCE(file->f_mode);
-
-	do {
-		if (!(fmode & FMODE_NOWAIT))
-			break;
-	} while (!try_cmpxchg(&file->f_mode, &fmode, fmode & ~FMODE_NOWAIT));
-}
+#include "pipe.h"
 
 /*
  * Check whether the contents of buf is OK to access. Since the content
  * is a page cache page, IO may be in flight.
  */
 static int page_cache_pipe_buf_confirm(struct pipe_inode_info *pipe,
-				       struct pipe_buffer *buf)
+				       struct pipe_buffer *buf, bool nonblock)
 {
 	struct folio *folio = page_folio(buf->page);
 	int err;
 
 	if (!folio_test_uptodate(folio)) {
+		if (nonblock)
+			return -EAGAIN;
 		folio_lock(folio);
 
 		/*
@@ -343,6 +330,162 @@ static void wakeup_pipe_writers(struct pipe_inode_info *pipe)
 	kill_fasync(&pipe->fasync_writers, SIGIO, POLL_OUT);
 }
 
+/* Let go of the pipe lock during a splice, with the wakeup that it owes. */
+static inline void splice_unlock(struct pipe_inode_info *pipe,
+				 struct splice_desc *sd)
+{
+	pipe_unlock(pipe);
+	if (sd->need_wakeup) {
+		wakeup_pipe_writers(pipe);
+		sd->need_wakeup = false;
+	}
+}
+
+/*
+ * Confirm the buffer at the tail of @pipe, which is locked, without the pipe
+ * lock, as that may wait. It is claimed meanwhile.
+ */
+static noinline int splice_confirm_tail(struct pipe_inode_info *pipe,
+					struct splice_desc *sd)
+{
+	/* A copy: the ring may be resized meanwhile. */
+	struct pipe_buffer buf = *pipe_buf(pipe, pipe->tail);
+	int ret;
+
+	pipe_claim(pipe, 1);
+	splice_unlock(pipe, sd);
+	ret = pipe_buf_confirm(pipe, &buf);
+	pipe_lock(pipe);
+	pipe_unclaim(pipe);
+	return ret;
+}
+
+/*
+ * Take @bytes out of the claimed buffers at the tail of @pipe, which is locked.
+ * The last one keeps what @bytes doesn't take of it. Releasing a buffer takes
+ * longer than looking at one. So this lets go of the pipe lock after every
+ * PIPE_HOLD_RELEASE buffers and tells the writers about the space. The claim
+ * keeps the rest meanwhile. Returns whether the writers still have to hear
+ * about space that was made since then.
+ */
+static __always_inline bool
+__pipe_consume_claimed(struct pipe_inode_info *pipe, size_t bytes)
+{
+	unsigned int tail = pipe->tail, released = 0;
+	bool made_space = false;
+
+	while (bytes) {
+		struct pipe_buffer *buf = pipe_buf(pipe, tail);
+
+		if (bytes < buf->len) {
+			buf->offset += bytes;
+			buf->len -= bytes;
+			break;
+		}
+		bytes -= buf->len;
+		buf->len = 0;
+		pipe_buf_release(pipe, buf);
+		pipe->tail = ++tail;
+		/* The private pipe of a task isn't locked and has no writers. */
+		if (pipe_is_private(pipe))
+			continue;
+		made_space = true;
+		if (++released == PIPE_HOLD_RELEASE && bytes) {
+			pipe_unlock(pipe);
+			wakeup_pipe_writers(pipe);
+			pipe_lock(pipe);
+			released = 0;
+			made_space = false;
+		}
+	}
+	return made_space;
+}
+
+/**
+ * pipe_claim_bytes - claim the buffers at the tail that hold @len bytes
+ * @pipe: the pipe, locked, its tail not claimed
+ * @len: how many bytes
+ * @bufs: room for as many buffers as @pipe holds
+ *
+ * For a consumer that takes @len bytes as a whole or not at all, like a
+ * splice() into /dev/fuse. Claim the buffers from the tail that hold @len
+ * bytes and copy them to @bufs, the last one cut to what @len takes of it. It
+ * takes no more than what @pipe holds now. One lock hold walks PIPE_HOLD_BUFS
+ * buffers at most. What was looked at stays claimed while the pipe lock is
+ * dropped in between.
+ *
+ * Return: how many buffers are claimed, or 0 if @pipe holds less than @len
+ * bytes. Then nothing is claimed. @pipe is locked.
+ */
+unsigned int pipe_claim_bytes(struct pipe_inode_info *pipe, size_t len,
+			      struct pipe_buffer *bufs)
+{
+	unsigned int end = pipe->head, tail = pipe->tail, n = 0;
+
+	while (len) {
+		struct pipe_buffer *buf;
+
+		if (n && !(n % PIPE_HOLD_BUFS)) {
+			pipe_claim(pipe, n);
+			pipe_unlock(pipe);
+			pipe_lock(pipe);
+		}
+		if (pipe_empty(end, tail + n)) {
+			/* What it looked at is claimed once it got that far. */
+			if (n >= PIPE_HOLD_BUFS)
+				pipe_unclaim(pipe);
+			return 0;
+		}
+		/* What may be a new ring: a resize keeps head and tail. */
+		buf = pipe_buf(pipe, tail + n);
+		bufs[n] = *buf;
+		bufs[n].len = min_t(size_t, buf->len, len);
+		len -= bufs[n++].len;
+	}
+	pipe_claim(pipe, n);
+	return n;
+}
+EXPORT_SYMBOL_GPL(pipe_claim_bytes);
+
+/**
+ * pipe_consume_claimed - take what was used of claimed buffers out of a pipe
+ * @pipe: the pipe, not locked
+ * @bytes: how many bytes of what pipe_claim_bytes() claimed were used
+ *
+ * Take @bytes out of the claimed buffers at the tail of @pipe and end the
+ * claim. The last buffer keeps what wasn't used of it. One lock hold takes
+ * PIPE_HOLD_RELEASE buffers out at most and the writers are told about the
+ * space each time.
+ */
+void pipe_consume_claimed(struct pipe_inode_info *pipe, size_t bytes)
+{
+	bool made_space;
+
+	pipe_lock(pipe);
+	made_space = __pipe_consume_claimed(pipe, bytes);
+	pipe_unclaim(pipe);
+	pipe_unlock(pipe);
+	if (made_space)
+		wakeup_pipe_writers(pipe);
+}
+EXPORT_SYMBOL_GPL(pipe_consume_claimed);
+
+/*
+ * The end of what one lock hold feeds: PIPE_HOLD_RELEASE buffers from @tail,
+ * up to where the splice ends. The private pipe of a task isn't locked and is
+ * fed in one go.
+ */
+static inline unsigned int splice_feed_end(const struct pipe_inode_info *pipe,
+					   const struct splice_desc *sd,
+					   unsigned int tail)
+{
+	unsigned int nr = pipe_occupancy(sd->end, tail);
+
+	if (!pipe_is_private(pipe))
+		nr = min(nr, PIPE_HOLD_RELEASE);
+	return tail + nr;
+}
+
 /**
  * splice_from_pipe_feed - feed available data from a pipe to a file
  * @pipe:	pipe to splice from
@@ -366,8 +509,8 @@ static void wakeup_pipe_writers(struct pipe_inode_info *pipe)
 static int splice_from_pipe_feed(struct pipe_inode_info *pipe, struct splice_desc *sd,
 			  splice_actor *actor)
 {
-	unsigned int head = pipe->head;
 	unsigned int tail = pipe->tail;
+	unsigned int head = splice_feed_end(pipe, sd, tail);
 	int ret;
 
 	while (!pipe_empty(head, tail)) {
@@ -377,11 +520,15 @@ static int splice_from_pipe_feed(struct pipe_inode_info *pipe, struct splice_des
 		if (sd->len > sd->total_len)
 			sd->len = sd->total_len;
 
-		ret = pipe_buf_confirm(pipe, buf);
-		if (unlikely(ret)) {
-			if (ret == -ENODATA)
-				ret = 0;
-			return ret;
+		if (unlikely(pipe_buf_try_confirm(pipe, buf))) {
+			ret = splice_confirm_tail(pipe, sd);
+			if (ret) {
+				if (ret == -ENODATA)
+					ret = 0;
+				return ret;
+			}
+			/* The ring may be a different one now. */
+			buf = pipe_buf(pipe, tail);
 		}
 
 		ret = actor(pipe, buf, sd);
@@ -400,12 +547,21 @@ static int splice_from_pipe_feed(struct pipe_inode_info *pipe, struct splice_des
 			pipe_buf_release(pipe, buf);
 			tail++;
 			pipe->tail = tail;
-			if (pipe->files)
+			if (!pipe_is_private(pipe))
 				sd->need_wakeup = true;
 		}
 
 		if (!sd->total_len)
 			return 0;
+	}
+
+	/*
+	 * More of what the splice takes than one lock hold feeds: let others
+	 * at the pipe before splice_from_pipe_next() looks at it again.
+	 */
+	if (unlikely(!pipe_empty(sd->end, head))) {
+		splice_unlock(pipe, sd);
+		pipe_lock(pipe);
 	}
 
 	return 1;
@@ -446,8 +602,8 @@ static int splice_from_pipe_next(struct pipe_inode_info *pipe, struct splice_des
 		return -ERESTARTSYS;
 
 repeat:
-	while (pipe_is_empty(pipe)) {
-		if (!pipe->writers)
+	while (!pipe_has_data(pipe)) {
+		if (pipe_is_empty(pipe) && !pipe->writers)
 			return 0;
 
 		if (sd->num_spliced)
@@ -469,6 +625,15 @@ repeat:
 
 	if (eat_empty_buffer(pipe))
 		goto repeat;
+
+	/*
+	 * A splice takes no more than what the pipe held when it started to
+	 * take, as with the pipe locked for all of it: it ends at that head.
+	 */
+	if (!sd->num_spliced)
+		sd->end = pipe->head;
+	else if (pipe_empty(pipe_end(pipe, sd->end), pipe->tail))
+		return 0;
 
 	return 1;
 }
@@ -513,8 +678,7 @@ static void splice_from_pipe_end(struct pipe_inode_info *pipe, struct splice_des
  * Description:
  *    This function does little more than loop over the pipe and call
  *    @actor to do the actual moving of a single struct pipe_buffer to
- *    the desired destination. See pipe_to_file, pipe_to_sendmsg, or
- *    pipe_to_user.
+ *    the desired destination. See pipe_to_null or pipe_to_sg.
  *
  */
 ssize_t __splice_from_pipe(struct pipe_inode_info *pipe, struct splice_desc *sd,
@@ -524,7 +688,6 @@ ssize_t __splice_from_pipe(struct pipe_inode_info *pipe, struct splice_desc *sd,
 
 	splice_from_pipe_begin(sd);
 	do {
-		cond_resched();
 		ret = splice_from_pipe_next(pipe, sd);
 		if (ret > 0)
 			ret = splice_from_pipe_feed(pipe, sd, actor);
@@ -568,6 +731,71 @@ ssize_t splice_from_pipe(struct pipe_inode_info *pipe, struct file *out,
 	return ret;
 }
 
+/* The buffers at the tail of a pipe that a splice writes out in one go. */
+struct splice_batch {
+	unsigned int nr;		/* segments */
+	unsigned int tail;		/* behind the last buffer */
+	size_t len;			/* bytes in the segments */
+	bool confirm;			/* @first has to be confirmed */
+	struct pipe_buffer first;	/* a copy of the first buffer then */
+};
+
+/*
+ * Note in @bvec what the buffers at the tail of @pipe hold, for a write of up
+ * to @sd->total_len bytes that ends at @sd->end: up to @max segments.
+ * Zero-length buffers are skipped. A buffer that has to wait to be confirmed
+ * can only be the first one. Then @b has a copy of it for
+ * splice_batch_unlock().
+ */
+static __always_inline void
+splice_batch_fill(struct pipe_inode_info *pipe, const struct splice_desc *sd,
+		  struct splice_batch *b, struct bio_vec *bvec,
+		  unsigned int max)
+{
+	unsigned int tail = pipe->tail, n;
+	size_t left = sd->total_len;
+
+	b->confirm = false;
+	for (n = 0; !pipe_empty(sd->end, tail) && left && n < max; tail++) {
+		struct pipe_buffer *buf = pipe_buf(pipe, tail);
+		size_t this_len = buf->len;
+
+		/* zero-length bvecs are not supported, skip them */
+		if (!this_len)
+			continue;
+		this_len = min(this_len, left);
+
+		/* One that has to wait to be confirmed can only be first. */
+		if (unlikely(pipe_buf_try_confirm(pipe, buf))) {
+			if (n)
+				break;
+			b->first = *buf;
+			b->confirm = true;
+		}
+
+		bvec_set_page(&bvec[n], buf->page, this_len, buf->offset);
+		left -= this_len;
+		n++;
+	}
+	b->nr = n;
+	b->tail = tail;
+	b->len = sd->total_len - left;
+}
+
+/*
+ * Claim the buffers of @b and let go of the pipe lock for the write, with the
+ * wakeup that the splice owes. A first buffer that has to wait to be confirmed
+ * is confirmed here. Returns 0 if the batch can be written.
+ */
+static __always_inline int
+splice_batch_unlock(struct pipe_inode_info *pipe, struct splice_desc *sd,
+		    struct splice_batch *b)
+{
+	pipe_claim(pipe, b->tail - pipe->tail);
+	splice_unlock(pipe, sd);
+	return b->confirm ? pipe_buf_confirm(pipe, &b->first) : 0;
+}
+
 /**
  * iter_file_splice_write - splice data from a pipe to a file
  * @pipe:	pipe info
@@ -592,110 +820,78 @@ iter_file_splice_write(struct pipe_inode_info *pipe, struct file *out,
 		.pos = *ppos,
 		.u.file = out,
 	};
-	int nbufs = pipe->max_usage;
-	struct bio_vec *array;
+	/* For a pipe of the usual size. The loop below fills it in. */
+	struct bio_vec stack[PIPE_DEF_BUFFERS] __uninitialized;
+	struct bio_vec *array = stack;
+	/* If the pipe grows meanwhile it takes more than one write. */
+	unsigned int nbufs = READ_ONCE(pipe->ring_size);
 	ssize_t ret;
 
 	if (!out->f_op->write_iter)
 		return -EINVAL;
 
-	array = kzalloc_objs(struct bio_vec, nbufs);
-	if (unlikely(!array))
-		return -ENOMEM;
+	if (nbufs > ARRAY_SIZE(stack)) {
+		/* No more than what one lock hold walks. */
+		nbufs = min(nbufs, PIPE_HOLD_BUFS);
+		array = kmalloc_objs(struct bio_vec, nbufs);
+		if (unlikely(!array))
+			return -ENOMEM;
+	} else {
+		nbufs = ARRAY_SIZE(stack);
+	}
 
 	pipe_lock(pipe);
 
 	splice_from_pipe_begin(&sd);
 	while (sd.total_len) {
+		struct splice_batch b __uninitialized;
 		struct kiocb kiocb;
 		struct iov_iter from;
-		unsigned int head, tail;
-		size_t left;
-		int n;
 
 		ret = splice_from_pipe_next(pipe, &sd);
 		if (ret <= 0)
 			break;
 
-		if (unlikely(nbufs < pipe->max_usage)) {
-			kfree(array);
-			nbufs = pipe->max_usage;
-			array = kzalloc_objs(struct bio_vec, nbufs);
-			if (!array) {
-				ret = -ENOMEM;
-				break;
-			}
-		}
-
-		head = pipe->head;
-		tail = pipe->tail;
-
 		/* build the vector */
-		left = sd.total_len;
-		for (n = 0; !pipe_empty(head, tail) && left && n < nbufs; tail++) {
-			struct pipe_buffer *buf = pipe_buf(pipe, tail);
-			size_t this_len = buf->len;
-
-			/* zero-length bvecs are not supported, skip them */
-			if (!this_len)
-				continue;
-			this_len = min(this_len, left);
-
-			ret = pipe_buf_confirm(pipe, buf);
-			if (unlikely(ret)) {
-				if (ret == -ENODATA)
-					ret = 0;
-				goto done;
-			}
-
-			bvec_set_page(&array[n], buf->page, this_len,
-				      buf->offset);
-			left -= this_len;
-			n++;
-		}
-
-		iov_iter_bvec(&from, ITER_SOURCE, array, n, sd.total_len - left);
+		splice_batch_fill(pipe, &sd, &b, array, nbufs);
+		iov_iter_bvec(&from, ITER_SOURCE, array, b.nr, b.len);
 		init_sync_kiocb(&kiocb, out);
 		kiocb.ki_pos = sd.pos;
-		ret = out->f_op->write_iter(&kiocb, &from);
+
+		/* The write can take its time, don't keep the pipe locked for it. */
+		ret = splice_batch_unlock(pipe, &sd, &b);
+		if (likely(!ret))
+			ret = out->f_op->write_iter(&kiocb, &from);
+		else if (ret == -ENODATA)
+			ret = 0;
+		pipe_lock(pipe);
+
 		sd.pos = kiocb.ki_pos;
-		if (ret <= 0)
+		if (ret <= 0) {
+			pipe_unclaim(pipe);
 			break;
-		if (unlikely(ret > sd.total_len - left)) {
+		}
+		if (unlikely(ret > b.len)) {
 			WARN_ONCE(1,
 				  "Splice Exceeded! ret=%zd tot=%zu left=%zu\n",
-				  ret, sd.total_len, left);
-			ret = sd.total_len - left;
+				  ret, sd.total_len, sd.total_len - b.len);
+			ret = b.len;
 		}
 
 		sd.num_spliced += ret;
 		sd.total_len -= ret;
 		*ppos = sd.pos;
 
-		/* dismiss the fully eaten buffers, adjust the partial one */
-		tail = pipe->tail;
-		while (ret) {
-			struct pipe_buffer *buf = pipe_buf(pipe, tail);
-			if (ret >= buf->len) {
-				ret -= buf->len;
-				buf->len = 0;
-				pipe_buf_release(pipe, buf);
-				tail++;
-				pipe->tail = tail;
-				if (pipe->files)
-					sd.need_wakeup = true;
-			} else {
-				buf->offset += ret;
-				buf->len -= ret;
-				ret = 0;
-			}
-		}
+		/* Take out what was written. A short write leaves the rest. */
+		if (__pipe_consume_claimed(pipe, ret))
+			sd.need_wakeup = true;
+		pipe_unclaim(pipe);
 	}
-done:
-	kfree(array);
 	splice_from_pipe_end(pipe, &sd);
 
 	pipe_unlock(pipe);
+	if (array != stack)
+		kfree(array);
 
 	if (sd.num_spliced)
 		ret = sd.num_spliced;
@@ -722,125 +918,61 @@ EXPORT_SYMBOL(iter_file_splice_write);
 ssize_t splice_to_socket(struct pipe_inode_info *pipe, struct file *out,
 			 loff_t *ppos, size_t len, unsigned int flags)
 {
+	struct splice_desc sd = {
+		.total_len = len,
+		.flags = flags,
+	};
 	struct socket *sock = sock_from_file(out);
 	struct bio_vec bvec[16];
 	struct msghdr msg = {};
 	ssize_t ret = 0;
-	size_t spliced = 0;
-	bool need_wakeup = false;
 
 	pipe_lock(pipe);
 
-	while (len > 0) {
-		unsigned int head, tail, bc = 0;
-		size_t remain = len;
+	splice_from_pipe_begin(&sd);
+	while (sd.total_len) {
+		struct splice_batch b __uninitialized;
 
-		/*
-		 * Check for signal early to make process killable when there
-		 * are always buffers available
-		 */
-		ret = -ERESTARTSYS;
-		if (signal_pending(current))
+		ret = splice_from_pipe_next(pipe, &sd);
+		if (ret <= 0)
 			break;
 
-		while (pipe_is_empty(pipe)) {
-			ret = 0;
-			if (!pipe->writers)
-				goto out;
-
-			if (spliced)
-				goto out;
-
-			ret = -EAGAIN;
-			if (flags & SPLICE_F_NONBLOCK)
-				goto out;
-
-			ret = -ERESTARTSYS;
-			if (signal_pending(current))
-				goto out;
-
-			if (need_wakeup) {
-				wakeup_pipe_writers(pipe);
-				need_wakeup = false;
-			}
-
-			pipe_wait_readable(pipe);
-		}
-
-		head = pipe->head;
-		tail = pipe->tail;
-
-		while (!pipe_empty(head, tail)) {
-			struct pipe_buffer *buf = pipe_buf(pipe, tail);
-			size_t seg;
-
-			if (!buf->len) {
-				tail++;
-				continue;
-			}
-
-			seg = min_t(size_t, remain, buf->len);
-
-			ret = pipe_buf_confirm(pipe, buf);
-			if (unlikely(ret)) {
-				if (ret == -ENODATA)
-					ret = 0;
-				break;
-			}
-
-			bvec_set_page(&bvec[bc++], buf->page, seg, buf->offset);
-			remain -= seg;
-			tail++;
-			if (remain == 0 || bc >= ARRAY_SIZE(bvec))
-				break;
-		}
-
-		if (!bc)
-			break;
+		splice_batch_fill(pipe, &sd, &b, bvec, ARRAY_SIZE(bvec));
 
 		msg.msg_flags = MSG_SPLICE_PAGES;
 		if (flags & SPLICE_F_MORE)
 			msg.msg_flags |= MSG_MORE;
-		if (remain && pipe_occupancy(pipe->head, tail) > 0)
+		if (b.len < sd.total_len && pipe_occupancy(sd.end, b.tail) > 0)
 			msg.msg_flags |= MSG_MORE;
 		if (out->f_flags & O_NONBLOCK)
 			msg.msg_flags |= MSG_DONTWAIT;
 
-		iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bvec, bc,
-			      len - remain);
-		ret = sock_sendmsg(sock, &msg);
-		if (ret <= 0)
+		iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bvec, b.nr, b.len);
+
+		/* The socket can take its time, don't keep the pipe locked for it. */
+		ret = splice_batch_unlock(pipe, &sd, &b);
+		if (likely(!ret))
+			ret = sock_sendmsg(sock, &msg);
+		else if (ret == -ENODATA)
+			ret = 0;
+		pipe_lock(pipe);
+
+		if (ret <= 0) {
+			pipe_unclaim(pipe);
 			break;
-
-		spliced += ret;
-		len -= ret;
-		tail = pipe->tail;
-		while (ret > 0) {
-			struct pipe_buffer *buf = pipe_buf(pipe, tail);
-			size_t seg = min_t(size_t, ret, buf->len);
-
-			buf->offset += seg;
-			buf->len -= seg;
-			ret -= seg;
-
-			if (!buf->len) {
-				pipe_buf_release(pipe, buf);
-				tail++;
-			}
 		}
 
-		if (tail != pipe->tail) {
-			pipe->tail = tail;
-			if (pipe->files)
-				need_wakeup = true;
-		}
+		sd.num_spliced += ret;
+		sd.total_len -= ret;
+
+		/* Take out what was sent. A short send leaves the rest. */
+		if (__pipe_consume_claimed(pipe, ret))
+			sd.need_wakeup = true;
+		pipe_unclaim(pipe);
 	}
 
-out:
-	pipe_unlock(pipe);
-	if (need_wakeup)
-		wakeup_pipe_writers(pipe);
-	return spliced ?: ret;
+	splice_unlock(pipe, &sd);
+	return sd.num_spliced ?: ret;
 }
 #endif
 
@@ -916,8 +1048,8 @@ static ssize_t do_splice_read(struct file *in, loff_t *ppos,
  * @flags:	Splice modifier flags (SPLICE_F_*)
  *
  * Splice the requested amount of data from the input file to the pipe.  This
- * is synchronous as the caller must hold the pipe lock across the entire
- * operation.
+ * is synchronous.  If anyone else can see @pipe the caller must hold the pipe
+ * lock.
  *
  * If successful, it returns the amount of data spliced, 0 if it hit the EOF or
  * a hole and a negative error code otherwise.
@@ -937,6 +1069,45 @@ ssize_t vfs_splice_read(struct file *in, loff_t *ppos,
 EXPORT_SYMBOL_GPL(vfs_splice_read);
 
 /*
+ * The pipe that is cached in the process for splicing without an explicit
+ * pipe. It is allocated on first use and lives as long as the process.
+ */
+static struct pipe_inode_info *splice_private_pipe(void)
+{
+	struct pipe_inode_info *pipe = current->splice_pipe;
+
+	if (likely(pipe))
+		return pipe;
+
+	pipe = alloc_private_pipe_info();
+	if (!pipe)
+		return NULL;
+
+	/*
+	 * We don't have an immediate reader, but we'll read the stuff
+	 * out of the pipe right after the splice_to_pipe(). So set
+	 * PIPE_READERS appropriately.
+	 */
+	pipe->readers = 1;
+
+	current->splice_pipe = pipe;
+	return pipe;
+}
+
+/* Release whatever an incomplete transfer left in the private pipe. */
+static void splice_private_pipe_reset(struct pipe_inode_info *pipe)
+{
+	unsigned int i;
+
+	for (i = 0; i < pipe->ring_size; i++) {
+		struct pipe_buffer *buf = &pipe->bufs[i];
+
+		if (buf->ops)
+			pipe_buf_release(pipe, buf);
+	}
+}
+
+/*
  * This is a special case helper to splice directly between two
  * points, without requiring an explicit pipe. Internally an allocated
  * pipe is cached in the process, and reused during the lifetime of
@@ -948,7 +1119,7 @@ static ssize_t splice_direct_to_actor(struct file *in, struct splice_desc *sd,
 	struct pipe_inode_info *pipe;
 	ssize_t ret, bytes;
 	size_t len;
-	int i, flags, more;
+	int flags, more;
 
 	/*
 	 * We require the input to be seekable, as we don't want to randomly
@@ -962,21 +1133,9 @@ static ssize_t splice_direct_to_actor(struct file *in, struct splice_desc *sd,
 	 * neither in nor out is a pipe, setup an internal pipe attached to
 	 * 'out' and transfer the wanted data from 'in' to 'out' through that
 	 */
-	pipe = current->splice_pipe;
-	if (unlikely(!pipe)) {
-		pipe = alloc_pipe_info();
-		if (!pipe)
-			return -ENOMEM;
-
-		/*
-		 * We don't have an immediate reader, but we'll read the stuff
-		 * out of the pipe right after the splice_to_pipe(). So set
-		 * PIPE_READERS appropriately.
-		 */
-		pipe->readers = 1;
-
-		current->splice_pipe = pipe;
-	}
+	pipe = splice_private_pipe();
+	if (unlikely(!pipe))
+		return -ENOMEM;
 
 	/*
 	 * Do the splice.
@@ -1001,6 +1160,8 @@ static ssize_t splice_direct_to_actor(struct file *in, struct splice_desc *sd,
 		size_t read_len;
 		loff_t pos = sd->pos, prev_pos = pos;
 
+		/* Neither the read nor the actor has to schedule. */
+		cond_resched();
 		ret = do_splice_read(in, &pos, pipe, len, flags);
 		if (unlikely(ret <= 0))
 			goto read_failure;
@@ -1055,12 +1216,7 @@ out_release:
 	 * If we did an incomplete transfer we must release
 	 * the pipe buffers in question:
 	 */
-	for (i = 0; i < pipe->ring_size; i++) {
-		struct pipe_buffer *buf = &pipe->bufs[i];
-
-		if (buf->ops)
-			pipe_buf_release(pipe, buf);
-	}
+	splice_private_pipe_reset(pipe);
 
 	if (!bytes)
 		bytes = ret;
@@ -1220,8 +1376,10 @@ static int wait_for_space(struct pipe_inode_info *pipe, unsigned flags)
 		}
 		if (!pipe_is_full(pipe))
 			return 0;
-		if (flags & SPLICE_F_NONBLOCK)
+		if (flags & SPLICE_F_NONBLOCK) {
+			pipe_set_nospace(pipe);
 			return -EAGAIN;
+		}
 		if (signal_pending(current))
 			return -ERESTARTSYS;
 		pipe_wait_writable(pipe);
@@ -1232,19 +1390,144 @@ static int splice_pipe_to_pipe(struct pipe_inode_info *ipipe,
 			       struct pipe_inode_info *opipe,
 			       size_t len, unsigned int flags);
 
-ssize_t splice_file_to_pipe(struct file *in,
-			    struct pipe_inode_info *opipe,
-			    loff_t *offset,
-			    size_t len, unsigned int flags)
+#ifdef CONFIG_NET
+/*
+ * A socket whose protocol has a ->splice_read() of its own hands out the
+ * fragments of its packets and not pages.
+ */
+static bool splice_reads_fragments(struct file *in)
 {
+	struct socket *sock = sock_from_file(in);
+
+	return sock && READ_ONCE(sock->ops)->splice_read;
+}
+#else
+static bool splice_reads_fragments(struct file *in)
+{
+	return false;
+}
+#endif
+
+/*
+ * How many buffers can a read of @len bytes from @in fill? One per page it
+ * touches, one more if it doesn't start at a page, and one for the header of
+ * a /dev/fuse request. Fragments get all the space, as with the pipe locked.
+ */
+static unsigned int splice_read_slots(struct file *in, size_t len)
+{
+	if (splice_reads_fragments(in))
+		return UINT_MAX;
+
+	/* do_splice_read() doesn't read more than this at a time. */
+	len = min_t(size_t, len, MAX_RW_COUNT);
+	return DIV_ROUND_UP(len + PAGE_SIZE - 1, PAGE_SIZE) + 1;
+}
+
+/*
+ * Let one read put up to @nr_slots buffers into the private pipe. That's a
+ * reservation, so PIPE_HOLD_BUFS at most. The ring only grows. If it can't,
+ * don't read with less: /dev/fuse would fail a request that it has taken off
+ * its queue.
+ */
+static int splice_private_pipe_size(struct pipe_inode_info *pipe,
+				    unsigned int nr_slots)
+{
+	if (nr_slots > pipe->ring_size) {
+		unsigned int size = roundup_pow_of_two(nr_slots);
+		struct pipe_buffer *bufs;
+
+		bufs = kzalloc_objs(*bufs, size, GFP_KERNEL_ACCOUNT | __GFP_NOWARN);
+		if (!bufs)
+			return -ENOMEM;
+		kfree(pipe->bufs);
+		pipe->bufs = bufs;
+		pipe->ring_size = size;
+	}
+	pipe->max_usage = nr_slots;
+	return 0;
+}
+
+/*
+ * Move the buffers of the private pipe to @opipe, which is locked and has
+ * slots reserved for them. If @opipe is empty and the buffers are in the same
+ * slots of a ring of the same size just exchange the rings.
+ */
+static unsigned int splice_private_to_pipe(struct pipe_inode_info *pipe,
+					   struct pipe_inode_info *opipe)
+{
+	unsigned int head = opipe->head, tail = pipe->tail;
+	unsigned int nr = pipe_buf_usage(pipe), i;
+
+	if (WARN_ON_ONCE(pipe_occupancy(head + nr, opipe->tail) >
+			 opipe->max_usage))
+		return 0;
+
+	if (pipe_is_empty(opipe) && head == tail &&
+	    opipe->ring_size == pipe->ring_size) {
+		swap(opipe->bufs, pipe->bufs);
+	} else {
+		for (i = 0; i < nr; i++) {
+			struct pipe_buffer *buf = pipe_buf(pipe, tail + i);
+
+			*pipe_buf(opipe, head + i) = *buf;
+			buf->ops = NULL;
+		}
+	}
+	pipe->tail = tail + nr;
+	opipe->head = head + nr;
+	return nr;
+}
+
+/*
+ * Fill @opipe from @in, which isn't a pipe: reserve slots, read into the
+ * private pipe of the task without the pipe lock and move what was read.
+ */
+ssize_t splice_file_to_pipe(struct file *in, struct pipe_inode_info *opipe,
+			    loff_t *offset, size_t len, unsigned int flags)
+{
+	struct pipe_inode_info *pipe;
+	unsigned int reserved, max_usage, nr;
 	ssize_t ret;
+
+	pipe = splice_private_pipe();
+	if (unlikely(!pipe))
+		return -ENOMEM;
+	if (WARN_ON_ONCE(!pipe_is_empty(pipe)))
+		return -EINVAL;
 
 	pipe_lock(opipe);
 	ret = wait_for_space(opipe, flags);
-	if (!ret)
-		ret = do_splice_read(in, offset, opipe, len, flags);
+	if (ret) {
+		pipe_unlock(opipe);
+		return ret;
+	}
+	reserved = pipe_reserve(opipe, splice_read_slots(in, len));
+	/* Read into the slots that the buffers will have in @opipe. */
+	pipe->tail = pipe->head = opipe->head;
 	pipe_unlock(opipe);
-	if (ret > 0)
+
+	max_usage = pipe->max_usage;
+	ret = splice_private_pipe_size(pipe, reserved);
+	if (!ret)
+		ret = do_splice_read(in, offset, pipe, len, flags);
+	pipe->max_usage = max_usage;
+
+	/* Give the slots back and put in what was read, whatever happened. */
+	pipe_lock(opipe);
+	pipe_unreserve(opipe, reserved);
+	nr = splice_private_to_pipe(pipe, opipe);
+	/* Short for lack of space, even if a slot was left for others. */
+	if (nr == reserved && ret > 0 && (size_t)ret < len)
+		pipe_set_nospace(opipe);
+	pipe_end_reserve(opipe);
+	pipe_unlock(opipe);
+
+	/* Nothing stays behind unless the reservation didn't hold. */
+	if (unlikely(!pipe_is_empty(pipe)))
+		splice_private_pipe_reset(pipe);
+	pipe->tail = pipe->head = 0;
+
+	if (nr)
 		wakeup_pipe_readers(opipe);
 	return ret;
 }
@@ -1361,16 +1644,10 @@ static ssize_t __do_splice(struct file *in, loff_t __user *off_in,
 	ipipe = get_pipe_info(in, true);
 	opipe = get_pipe_info(out, true);
 
-	if (ipipe) {
-		if (off_in)
-			return -ESPIPE;
-		pipe_clear_nowait(in);
-	}
-	if (opipe) {
-		if (off_out)
-			return -ESPIPE;
-		pipe_clear_nowait(out);
-	}
+	if (ipipe && off_in)
+		return -ESPIPE;
+	if (opipe && off_out)
+		return -ESPIPE;
 
 	if (off_out) {
 		if (copy_from_user(&offset, off_out, sizeof(loff_t)))
@@ -1395,56 +1672,236 @@ static ssize_t __do_splice(struct file *in, loff_t __user *off_in,
 	return ret;
 }
 
-static ssize_t iter_to_pipe(struct iov_iter *from,
-			    struct pipe_inode_info *pipe)
+/*
+ * iov_iter_get_pages2() for the pages that are there: no page fault and no
+ * mmap_lock, so the pipe may stay locked. Stops at the first one that isn't.
+ */
+static ssize_t vmsplice_get_pages_fast(struct iov_iter *from,
+				       struct page **pages,
+				       unsigned int maxpages, size_t *start)
 {
-	struct pipe_buffer buf = {
-		.ops = &user_page_pipe_buf_ops,
-	};
-	size_t total = 0;
-	ssize_t ret = 0;
+	size_t len = min(iter_iov_len(from), iov_iter_count(from));
+	unsigned long addr = (unsigned long)iter_iov_addr(from);
+	int got;
 
-	while (iov_iter_count(from)) {
+	if (!len)
+		return 0;
+	*start = offset_in_page(addr);
+	maxpages = min_t(size_t, maxpages, DIV_ROUND_UP(len + *start, PAGE_SIZE));
+	got = get_user_pages_fast_only(addr - *start, maxpages, 0, pages);
+	if (got <= 0)
+		return 0;
+	len = min_t(size_t, len, got * PAGE_SIZE - *start);
+	iov_iter_advance(from, len);
+	return len;
+}
+
+/*
+ * Add the pages behind @from to @pipe, which is locked and has room for @max
+ * of them. Nobody sees the buffers before the head is stored at the end.
+ * Returns how many there were and their bytes in @total, or 0 if one of the
+ * pages isn't there. Then nothing went in.
+ */
+static unsigned int vmsplice_link_fast(struct pipe_inode_info *pipe,
+				       struct iov_iter *from, unsigned int max,
+				       size_t *total)
+{
+	unsigned int head = pipe->head, n = 0;
+	size_t bytes = 0;
+
+	while (n < max && iov_iter_count(from)) {
 		struct page *pages[16];
+		unsigned int maxpages;
 		ssize_t left;
 		size_t start;
-		int i, n;
+		int i;
 
-		left = iov_iter_get_pages2(from, pages, ~0UL, 16, &start);
-		if (left <= 0) {
-			ret = left;
-			break;
-		}
+		maxpages = min_t(unsigned int, max - n, ARRAY_SIZE(pages));
+		left = vmsplice_get_pages_fast(from, pages, maxpages, &start);
+		if (left <= 0)
+			goto fault;
+		bytes += left;
+		for (i = 0; left; i++) {
+			size_t size = umin(left, PAGE_SIZE - start);
 
-		n = DIV_ROUND_UP(left + start, PAGE_SIZE);
-		for (i = 0; i < n; i++) {
-			int size = umin(left, PAGE_SIZE - start);
-
-			buf.page = pages[i];
-			buf.offset = start;
-			buf.len = size;
-			ret = add_to_pipe(pipe, &buf);
-			if (unlikely(ret < 0)) {
-				iov_iter_revert(from, left);
-				// this one got dropped by add_to_pipe()
-				while (++i < n)
-					put_page(pages[i]);
-				goto out;
-			}
-			total += ret;
+			*pipe_buf(pipe, head + n++) = (struct pipe_buffer) {
+				.page	= pages[i],
+				.offset	= start,
+				.len	= size,
+				.ops	= &user_page_pipe_buf_ops,
+			};
 			left -= size;
 			start = 0;
 		}
 	}
-out:
-	return total ? total : ret;
+	pipe->head = head + n;
+	*total = bytes;
+	return n;
+
+fault:
+	while (n)
+		pipe_buf_release(pipe, pipe_buf(pipe, head + --n));
+	iov_iter_revert(from, bytes);
+	return 0;
 }
 
-static int pipe_to_user(struct pipe_inode_info *pipe, struct pipe_buffer *buf,
-			struct splice_desc *sd)
+/*
+ * Take references on up to @max pages behind @from and note in @bvec what of
+ * each goes into a pipe. Returns the error that stopped it early, if any.
+ */
+static ssize_t vmsplice_get_pages(struct iov_iter *from, struct bio_vec *bvec,
+				  unsigned int max, unsigned int *nr)
 {
-	int n = copy_page_to_iter(buf->page, buf->offset, sd->len, sd->u.data);
-	return n == sd->len ? n : -EFAULT;
+	unsigned int n = 0;
+	ssize_t left = 0;
+
+	while (n < max && iov_iter_count(from)) {
+		struct page *pages[16];
+		unsigned int maxpages;
+		size_t start;
+		int i, npages;
+
+		maxpages = min_t(unsigned int, max - n, ARRAY_SIZE(pages));
+		left = iov_iter_get_pages2(from, pages, ~0UL, maxpages, &start);
+		if (left <= 0)
+			break;
+
+		npages = DIV_ROUND_UP(left + start, PAGE_SIZE);
+		for (i = 0; i < npages; i++) {
+			size_t size = umin(left, PAGE_SIZE - start);
+
+			bvec_set_page(&bvec[n++], pages[i], size, start);
+			left -= size;
+			start = 0;
+		}
+	}
+	*nr = n;
+	return left;
+}
+
+/*
+ * Link the @nr pages in @bvec into @pipe, which is locked and has room for
+ * them. They all show up at once.
+ */
+static size_t vmsplice_link_pages(struct pipe_inode_info *pipe,
+				  const struct bio_vec *bvec, unsigned int nr)
+{
+	unsigned int head = pipe->head;
+	size_t total = 0;
+	unsigned int n;
+
+	for (n = 0; n < nr; n++) {
+		if (WARN_ON_ONCE(pipe_full(head, pipe->tail, pipe->max_usage))) {
+			put_page(bvec[n].bv_page);
+			continue;
+		}
+		*pipe_buf(pipe, head++) = (struct pipe_buffer) {
+			.page	= bvec[n].bv_page,
+			.offset	= bvec[n].bv_offset,
+			.len	= bvec[n].bv_len,
+			.ops	= &user_page_pipe_buf_ops,
+		};
+		total += bvec[n].bv_len;
+	}
+	pipe->head = head;
+	return total;
+}
+
+static bool vmsplice_feed_user_consume(struct pipe_inode_info *pipe,
+				       struct splice_desc *sd, size_t len)
+{
+	struct pipe_buffer *buf = pipe_buf(pipe, pipe->tail);
+
+	buf->offset += len;
+	buf->len -= len;
+
+	sd->num_spliced += len;
+	sd->pos += len;
+	sd->total_len -= len;
+
+	if (buf->len)
+		return false;
+	pipe_buf_release(pipe, buf);
+	pipe->tail++;
+	sd->need_wakeup = true;
+	return true;
+}
+
+/* Copy a batch without the pipe lock. Returns like vmsplice_feed_user(). */
+static noinline int vmsplice_feed_user_unlocked(struct pipe_inode_info *pipe,
+						struct splice_desc *sd)
+{
+	struct pipe_buffer bufs[PIPE_DEF_BUFFERS] __uninitialized;
+	unsigned int copied, nr, i;
+	int error;
+
+	nr = pipe_claim_tail(pipe, sd->total_len, sd->end, bufs);
+	/* Like read(): wake the writers for the space made so far. */
+	pipe_unlock(pipe);
+	if (sd->need_wakeup) {
+		pipe_wake_writers(pipe);
+		sd->need_wakeup = false;
+	}
+	copied = pipe_copy_claimed(pipe, bufs, nr, sd->u.data, &error);
+	pipe_lock(pipe);
+
+	/* The ring may be a different one now. */
+	for (i = 0; i < copied; i++) {
+		/* Only the last buffer of a batch can have data left. */
+		if (!vmsplice_feed_user_consume(pipe, sd, bufs[i].len) &&
+		    WARN_ON_ONCE(i + 1 < copied))
+			break;
+	}
+	pipe_unclaim(pipe);
+	if (error == -ENODATA)
+		return 0;
+	if (error)
+		return error;
+	return sd->total_len ? 1 : 0;
+}
+
+/*
+ * splice_from_pipe_feed() for user memory. A page fault there and waiting for
+ * a buffer to be confirmed happen without the pipe lock.
+ */
+static int vmsplice_feed_user(struct pipe_inode_info *pipe,
+			      struct splice_desc *sd)
+{
+	bool unlocked = false;
+
+	/* Up to where the pipe ended when the splice started to take. */
+	while (!pipe_empty(sd->end, pipe->tail)) {
+		struct pipe_buffer *buf = pipe_buf(pipe, pipe->tail);
+		size_t len = min_t(size_t, buf->len, sd->total_len);
+		size_t copied = 0;
+		int ret;
+
+		if (!len)
+			return 0;
+
+		/*
+		 * No more than PIPE_HOLD_BYTES with the pipe locked. Memory
+		 * that needed a page fault once likely needs more.
+		 */
+		if (likely(!unlocked && sd->num_spliced < PIPE_HOLD_BYTES &&
+			   !pipe_buf_try_confirm(pipe, buf)))
+			copied = pipe_buf_copy_nofault(buf, len, sd->u.data);
+		if (unlikely(copied < len)) {
+			/* This buffer and more without the pipe lock. */
+			iov_iter_revert(sd->u.data, copied);
+			unlocked = true;
+			ret = vmsplice_feed_user_unlocked(pipe, sd);
+			if (ret <= 0)
+				return ret;
+			continue;
+		}
+
+		vmsplice_feed_user_consume(pipe, sd, len);
+		if (!sd->total_len)
+			return 0;
+	}
+
+	return 1;
 }
 
 /*
@@ -1465,12 +1922,20 @@ static ssize_t vmsplice_to_user(struct file *file, struct iov_iter *iter,
 	if (!pipe)
 		return -EBADF;
 
-	pipe_clear_nowait(file);
-
 	if (sd.total_len) {
 		pipe_lock(pipe);
-		ret = __splice_from_pipe(pipe, &sd, pipe_to_user);
+
+		splice_from_pipe_begin(&sd);
+		do {
+			ret = splice_from_pipe_next(pipe, &sd);
+			if (ret > 0)
+				ret = vmsplice_feed_user(pipe, &sd);
+		} while (ret > 0);
+		splice_from_pipe_end(pipe, &sd);
 		pipe_unlock(pipe);
+
+		if (sd.num_spliced)
+			ret = sd.num_spliced;
 	}
 
 	if (ret > 0)
@@ -1483,27 +1948,67 @@ static ssize_t vmsplice_to_user(struct file *file, struct iov_iter *iter,
  * vmsplice splices a user address range into a pipe. It can be thought of
  * as splice-from-memory, where the regular splice is splice-from-file (or
  * to file). In both cases the output is a pipe, naturally.
+ *
+ * Pages that are there go in with the pipe locked. If one isn't, getting at it
+ * may need a page fault, which isn't taken with the pipe locked. So reserve
+ * slots for all of them then: one call is one piece in the pipe.
  */
 static ssize_t vmsplice_to_pipe(struct file *file, struct iov_iter *iter,
 				unsigned int flags)
 {
+	/* For a pipe of the usual size. vmsplice_get_pages() fills it in. */
+	struct bio_vec stack[PIPE_DEF_BUFFERS] __uninitialized;
+	struct bio_vec *bvec = stack;
 	struct pipe_inode_info *pipe;
-	ssize_t ret = 0;
+	unsigned int want, reserved = 0, nr;
+	size_t total = 0;
+	ssize_t ret;
 
 	pipe = get_pipe_info(file, true);
 	if (!pipe)
 		return -EBADF;
 
-	pipe_clear_nowait(file);
-
 	pipe_lock(pipe);
 	ret = wait_for_space(pipe, flags);
-	if (!ret)
-		ret = iter_to_pipe(iter, pipe);
+	if (ret) {
+		pipe_unlock(pipe);
+		return ret;
+	}
+	want = min_t(unsigned int, iov_iter_npages(iter, PIPE_HOLD_BUFS),
+		     pipe_fill_slots(pipe));
+	nr = vmsplice_link_fast(pipe, iter, want, &total);
+	if (!nr) {
+		/* Still @want slots: nothing changed under the lock. */
+		reserved = pipe_reserve(pipe, want);
+		pipe_unlock(pipe);
+
+		/* A reservation is PIPE_HOLD_BUFS at most: 4k. */
+		if (reserved > ARRAY_SIZE(stack))
+			bvec = kmalloc_objs(*bvec, reserved);
+		if (bvec)
+			ret = vmsplice_get_pages(iter, bvec, reserved, &nr);
+		else
+			ret = -ENOMEM;
+
+		/* The reservation goes back whatever happened. */
+		pipe_lock(pipe);
+		pipe_unreserve(pipe, reserved);
+		total = vmsplice_link_pages(pipe, bvec, nr);
+	}
+	/* Short for lack of space, even if a slot was left for others. */
+	if (nr == want && iov_iter_count(iter))
+		pipe_set_nospace(pipe);
+	/* Nobody was kept out by a call that fit without a reservation. */
+	if (reserved || iov_iter_count(iter))
+		pipe_end_reserve(pipe);
 	pipe_unlock(pipe);
-	if (ret > 0) {
+
+	if (bvec != stack)
+		kfree(bvec);
+	if (total) {
 		wakeup_pipe_readers(pipe);
 		fsnotify_modify(file);
+		return total;
 	}
 	return ret;
 }
@@ -1521,7 +2026,8 @@ static ssize_t vmsplice_to_pipe(struct file *file, struct iov_iter *iter,
  *	- Lots of nasty vm tricks, that are neither fast nor flexible (it
  *	  has restriction limitations on both ends of the pipe).
  *
- * Currently we punt and implement it as a normal copy, see pipe_to_user().
+ * Currently we punt and implement it as a normal copy, see
+ * vmsplice_feed_user().
  *
  */
 SYSCALL_DEFINE4(vmsplice, int, fd, const struct iovec __user *, uiov,
@@ -1590,16 +2096,8 @@ SYSCALL_DEFINE6(splice, int, fd_in, loff_t __user *, off_in,
  */
 static int ipipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
 {
-	int ret;
+	int ret = 0;
 
-	/*
-	 * Check the pipe occupancy without the inode lock first. This function
-	 * is speculative anyways, so missing one is ok.
-	 */
-	if (!pipe_is_empty(pipe))
-		return 0;
-
-	ret = 0;
 	pipe_lock(pipe);
 
 	while (pipe_is_empty(pipe)) {
@@ -1621,42 +2119,63 @@ static int ipipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
 }
 
 /*
- * Make sure there's writeable room. Wait for room if we can, otherwise
- * return an appropriate error.
+ * Wait for data in @ipipe and for room in @opipe if we can, lock both pipes
+ * and wait for a claim on @ipipe to go. Room found with the lock of @opipe
+ * held counts as sleeping for it until both pipes are locked. Returns 0 with
+ * both pipes locked or an appropriate error with neither.
  */
-static int opipe_prep(struct pipe_inode_info *pipe, unsigned int flags)
+static int splice_lock_pipes(struct pipe_inode_info *ipipe,
+			     struct pipe_inode_info *opipe, unsigned int flags)
 {
+	bool counted = false;
 	int ret;
 
 	/*
 	 * Check pipe occupancy without the inode lock first. This function
 	 * is speculative anyways, so missing one is ok.
 	 */
-	if (!pipe_is_full(pipe))
-		return 0;
-
-	ret = 0;
-	pipe_lock(pipe);
-
-	while (pipe_is_full(pipe)) {
-		if (!pipe->readers) {
-			send_sig(SIGPIPE, current, 0);
-			ret = -EPIPE;
-			break;
-		}
-		if (flags & SPLICE_F_NONBLOCK) {
-			ret = -EAGAIN;
-			break;
-		}
-		if (signal_pending(current)) {
-			ret = -ERESTARTSYS;
-			break;
-		}
-		pipe_wait_writable(pipe);
+	if (pipe_is_empty_lockless(ipipe)) {
+		ret = ipipe_prep(ipipe, flags);
+		if (ret)
+			return ret;
 	}
 
-	pipe_unlock(pipe);
-	return ret;
+	if (pipe_is_full_lockless(opipe)) {
+		pipe_lock(opipe);
+		ret = wait_for_space(opipe, flags);
+		if (!ret) {
+			opipe->space_waiters++;
+			counted = true;
+		}
+		pipe_unlock(opipe);
+		if (ret)
+			return ret;
+	}
+
+	/*
+	 * Potential ABBA deadlock, work around it by ordering lock
+	 * grabbing by pipe info address. Otherwise two different processes
+	 * could deadlock (one doing tee from A -> B, the other from B -> A).
+	 */
+	pipe_double_lock(ipipe, opipe);
+	if (counted)
+		opipe->space_waiters--;
+	if (flags & SPLICE_F_NONBLOCK)
+		return 0;
+	return pipe_double_wait_unclaimed(ipipe, opipe);
+}
+
+/*
+ * A splice between two pipes that stops short or didn't move anything: if that
+ * was for lack of space in @opipe, whoever makes space has to say so.
+ */
+static ssize_t splice_pipe_stop(struct pipe_inode_info *opipe,
+				unsigned int o_head, unsigned int o_tail,
+				ssize_t ret)
+{
+	if (pipe_full(o_head, o_tail, opipe->max_usage))
+		pipe_set_nospace(opipe);
+	return ret ?: -EAGAIN;
 }
 
 /*
@@ -1672,22 +2191,13 @@ static int splice_pipe_to_pipe(struct pipe_inode_info *ipipe,
 	int ret = 0;
 	bool input_wakeup = false;
 
+	/* Both pipes stay locked for all of it: no more than this per call. */
+	len = min_t(size_t, len, PIPE_HOLD_BUFS * PAGE_SIZE);
 
 retry:
-	ret = ipipe_prep(ipipe, flags);
+	ret = splice_lock_pipes(ipipe, opipe, flags);
 	if (ret)
 		return ret;
-
-	ret = opipe_prep(opipe, flags);
-	if (ret)
-		return ret;
-
-	/*
-	 * Potential ABBA deadlock, work around it by ordering lock
-	 * grabbing by pipe info address. Otherwise two different processes
-	 * could deadlock (one doing tee from A -> B, the other from B -> A).
-	 */
-	pipe_double_lock(ipipe, opipe);
 
 	i_tail = ipipe->tail;
 	o_head = opipe->head;
@@ -1710,16 +2220,13 @@ retry:
 
 		/*
 		 * Cannot make any progress, because either the input
-		 * pipe is empty or the output pipe is full.
+		 * pipe is empty or claimed or the output pipe is full.
 		 */
-		if (pipe_empty(i_head, i_tail) ||
+		if (pipe_empty(i_head, i_tail) || pipe_claimed(ipipe) ||
 		    pipe_full(o_head, o_tail, opipe->max_usage)) {
-			/* Already processed some buffers, break */
-			if (ret)
-				break;
-
-			if (flags & SPLICE_F_NONBLOCK) {
-				ret = -EAGAIN;
+			/* Already processed some buffers or can't wait, break */
+			if (ret || (flags & SPLICE_F_NONBLOCK)) {
+				ret = splice_pipe_stop(opipe, o_head, o_tail, ret);
 				break;
 			}
 
@@ -1728,8 +2235,7 @@ retry:
 			 * managed to process any buffers.  A zero return
 			 * value means EOF, so retry instead.
 			 */
-			pipe_unlock(ipipe);
-			pipe_unlock(opipe);
+			pipe_double_unlock(ipipe, opipe);
 			goto retry;
 		}
 
@@ -1774,8 +2280,7 @@ retry:
 		len -= o_len;
 	} while (len);
 
-	pipe_unlock(ipipe);
-	pipe_unlock(opipe);
+	pipe_double_unlock(ipipe, opipe);
 
 	/*
 	 * If we put data in the output pipe, wakeup any potential readers.
@@ -1801,21 +2306,12 @@ static ssize_t link_pipe(struct pipe_inode_info *ipipe,
 	unsigned int i_tail, o_tail;
 	ssize_t ret = 0;
 
+	/* Both pipes stay locked for all of it: no more than this per call. */
+	len = min_t(size_t, len, PIPE_HOLD_BUFS * PAGE_SIZE);
 retry:
-	ret = ipipe_prep(ipipe, flags);
+	ret = splice_lock_pipes(ipipe, opipe, flags);
 	if (ret)
 		return ret;
-
-	ret = opipe_prep(opipe, flags);
-	if (ret)
-		return ret;
-
-	/*
-	 * Potential ABBA deadlock, work around it by ordering lock
-	 * grabbing by pipe info address. Otherwise two different processes
-	 * could deadlock (one doing tee from A -> B, the other from B -> A).
-	 */
-	pipe_double_lock(ipipe, opipe);
 
 	i_tail = ipipe->tail;
 	o_head = opipe->head;
@@ -1835,16 +2331,13 @@ retry:
 			break;
 
 		/*
-		 * If we have iterated all input buffers or run out of
-		 * output room, break.
+		 * If we have iterated all input buffers, they are claimed or
+		 * we have run out of output room, break.
 		 */
-		if (pipe_empty(i_head, i_tail) ||
+		if (pipe_empty(i_head, i_tail) || pipe_claimed(ipipe) ||
 		    pipe_full(o_head, o_tail, opipe->max_usage)) {
-			if (ret)
-				break;
-
-			if (flags & SPLICE_F_NONBLOCK) {
-				ret = -EAGAIN;
+			if (ret || (flags & SPLICE_F_NONBLOCK)) {
+				ret = splice_pipe_stop(opipe, o_head, o_tail, ret);
 				break;
 			}
 
@@ -1853,8 +2346,7 @@ retry:
 			 * linked any buffers. A zero return value means EOF,
 			 * so retry instead.
 			 */
-			pipe_unlock(ipipe);
-			pipe_unlock(opipe);
+			pipe_double_unlock(ipipe, opipe);
 			goto retry;
 		}
 
@@ -1886,8 +2378,7 @@ retry:
 		i_tail++;
 	} while (len);
 
-	pipe_unlock(ipipe);
-	pipe_unlock(opipe);
+	pipe_double_unlock(ipipe, opipe);
 
 	/*
 	 * If we put data in the output pipe, wakeup any potential readers.

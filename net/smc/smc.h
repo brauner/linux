@@ -11,6 +11,7 @@
 #ifndef __SMC_H
 #define __SMC_H
 
+#include <linux/llist.h>
 #include <linux/socket.h>
 #include <linux/types.h>
 #include <linux/compiler.h> /* __aligned */
@@ -268,6 +269,13 @@ struct smc_connection {
 	atomic_t		splice_pending;	/* number of spliced bytes
 						 * pending processing
 						 */
+	struct list_head	splice_list;	/* the spliced bytes pending
+						 * processing, oldest first
+						 */
+	struct llist_head	splice_bufs;	/* spliced bytes that the pipe
+						 * is done with
+						 */
+	struct work_struct	splice_work;	/* process splice_bufs */
 #ifndef KERNEL_HAS_ATOMIC64
 	spinlock_t		acurs_lock;	/* protect cursors */
 #endif
