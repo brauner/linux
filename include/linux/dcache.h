@@ -320,9 +320,13 @@ extern struct dentry *d_lookup(const struct dentry *, const struct qstr *);
  *                         references is idle: it sits on the LRU or
  *                         somebody is about to put it there or to kill it.
  *   D_COUNT_FROZEN | n    n references and the count is frozen, see
- *                         d_count_freeze().
+ *                         d_count_freeze().  n includes whoever is
+ *                         waiting in dget_not_dead() for it to unfreeze.
  *   D_COUNT_DEAD          dead.  The dentry is on its way to being freed
- *                         and nobody gets a reference to it anymore.
+ *                         and nobody gets a reference to it anymore.  A
+ *                         dget_not_dead() that comes too late still adds
+ *                         to the count, so everything around D_COUNT_DEAD
+ *                         is dead.
  *
  * Everything that isn't a plain number of references is negative, so the
  * fastpaths only look at the sign.  The frozen counts are the negative
@@ -409,6 +413,10 @@ static inline bool d_dead(const struct dentry *dentry)
  * caller is done, and whoever drops one has to take ->d_lock before it
  * looks at @dentry again.  The count must be unfrozen before ->d_lock is
  * dropped.
+ *
+ * dget_not_dead() still adds to a frozen count before it waits for
+ * ->d_lock.  So d_count() of a frozen count may be higher than what this
+ * returned.  Whoever is counted that way doesn't have a reference yet.
  *
  * A dentry that is dead can't be frozen and neither can a dentry that is
  * freed without an RCU delay.
@@ -509,14 +517,14 @@ bool dget_not_dead_slow(struct dentry *dentry);
  */
 static inline bool dget_not_dead(struct dentry *dentry)
 {
-	long count = atomic_long_read(&dentry->__d_count);
-
-	do {
-		/* Dead or frozen. */
-		if (unlikely(count < 0))
-			return dget_not_dead_slow(dentry);
-	} while (!atomic_long_try_cmpxchg(&dentry->__d_count, &count, count + 1));
-	return true;
+	/*
+	 * Add first and look afterwards.  A count that is dead or frozen
+	 * stays what it is with one more, and the slowpath finds out
+	 * whether the one more is a reference.
+	 */
+	if (likely(!atomic_long_add_negative(1, &dentry->__d_count)))
+		return true;
+	return dget_not_dead_slow(dentry);
 }
 
 /* dentry->d_inode->i_lock must be held by caller */

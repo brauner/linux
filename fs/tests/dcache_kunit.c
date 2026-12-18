@@ -428,9 +428,12 @@ static void dcache_test_freeze(struct kunit *test)
 	mdelay(100);
 	KUNIT_EXPECT_FALSE(test, completion_done(&get.done));
 	KUNIT_EXPECT_FALSE(test, completion_done(&put.done));
-	/* nothing was added, the one that is dropped may be gone already */
+	/*
+	 * The one that is dropped may be gone already and the one that
+	 * waits to be taken may be counted already.
+	 */
 	count = d_count(dentry);
-	KUNIT_EXPECT_TRUE(test, count == 3 || count == 4);
+	KUNIT_EXPECT_TRUE(test, count >= 3 && count <= 5);
 	KUNIT_EXPECT_LT(test, atomic_long_read(&dentry->__d_count), 0);
 	d_count_unfreeze(dentry);
 	spin_unlock(&dentry->d_lock);

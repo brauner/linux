@@ -489,29 +489,46 @@ static inline void d_mark_dead(struct dentry *dentry)
 
 /**
  * dget_not_dead_slow - the slowpath of dget_not_dead()
- * @dentry: dentry whose count is dead or frozen
+ * @dentry: dentry whose count was dead or frozen when one was added to it
  *
  * A frozen count means that somebody who holds ->d_lock doesn't want new
  * references right now.  They may be turning the dentry negative or they
- * may be killing it.  So wait for ->d_lock and see what is left.
+ * may be killing it.  What dget_not_dead() added to the count is a
+ * reference once they unfreeze, and it is gone if they mark the dentry
+ * dead.  So wait for ->d_lock and see which one it is.
  *
  * Return: true if a reference was taken, false if @dentry is dead.
  */
 bool dget_not_dead_slow(struct dentry *dentry)
 {
-	bool ret = false;
+	long count = atomic_long_read(&dentry->__d_count);
+	bool ret;
 
-	/* Nothing comes back from the dead. */
-	if (d_dead(dentry))
+	/* Unfrozen in the meantime. */
+	if (count >= 0)
+		return true;
+
+	/*
+	 * Nothing comes back from the dead.  Put the count back into the
+	 * middle of the dead ones so that no number of latecomers gets it
+	 * out of there.
+	 */
+	if (__d_count_dead(count)) {
+		atomic_long_set(&dentry->__d_count, D_COUNT_DEAD);
 		return false;
+	}
+
+	/* Below zero: somebody dropped a reference that nobody held. */
+	if (!__d_count_frozen(count)) {
+		atomic_long_dec(&dentry->__d_count);
+		return false;
+	}
 
 	spin_lock(&dentry->d_lock);
+	count = atomic_long_read(&dentry->__d_count);
 	/* Whoever froze the count held ->d_lock and is done. */
-	VFS_WARN_ON_ONCE(__d_count_frozen(atomic_long_read(&dentry->__d_count)));
-	if (likely(atomic_long_read(&dentry->__d_count) >= 0)) {
-		dget_dlock(dentry);
-		ret = true;
-	}
+	VFS_WARN_ON_ONCE(__d_count_frozen(count));
+	ret = count >= 0;
 	spin_unlock(&dentry->d_lock);
 	return ret;
 }
