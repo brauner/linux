@@ -1581,7 +1581,8 @@ static int afs_unlink(struct inode *dir, struct dentry *dentry)
 	}
 
 	spin_lock(&dentry->d_lock);
-	if (d_count(dentry) > 1) {
+	if (d_count_freeze(dentry) > 1) {
+		d_count_unfreeze(dentry);
 		spin_unlock(&dentry->d_lock);
 		/* Start asynchronous writeout of the inode */
 		write_inode_now(d_inode(dentry), 0);
@@ -1593,6 +1594,7 @@ static int afs_unlink(struct inode *dir, struct dentry *dentry)
 		__d_drop(dentry);
 		op->unlink.need_rehash = true;
 	}
+	d_count_unfreeze(dentry);
 	spin_unlock(&dentry->d_lock);
 
 	op->file[1].vnode = vnode;
