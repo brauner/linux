@@ -716,6 +716,68 @@ void pipe_wake_writers(struct pipe_inode_info *pipe)
 	kill_fasync(&pipe->fasync_writers, SIGIO, POLL_OUT);
 }
 
+/*
+ * A copy with the pipe locked comes up short if the memory needs a page fault,
+ * and the call copies again without the pipe lock. Each side of a pipe counts
+ * the consecutive calls that this happened to, in pipe->read_miss and
+ * pipe->write_miss. From PIPE_MISS_SKIP of them on the next call doesn't try:
+ * it copies without the pipe lock right away.
+ *
+ * Nothing says when the memory is there again, so a call has to try from time
+ * to time: the first one after one call that didn't, and each time the try
+ * comes up short again after twice as many, up to 1 << PIPE_MISS_SHIFT. A copy
+ * that goes through ends all of it.
+ *
+ * A read counts once: after a copy that came up short it doesn't try again. A
+ * write counts each time it takes the pipe lock to copy.
+ */
+
+/*
+ * A buffer that is touched for the first time and a page that was reclaimed
+ * make one copy come up short and the next call finds the memory there. Two
+ * consecutive ones tell a caller that brings new memory with every call from
+ * that.
+ */
+#define PIPE_MISS_SKIP	2
+
+/*
+ * The calls that don't try double with each try that comes up short, like the
+ * time for which tcp_fastopen_active_should_disable() gives up on TCP Fast
+ * Open, and are limited to 2^6 like it. So a caller that keeps bringing new
+ * memory has the failed copy once in 65 calls, and once the memory is there
+ * again up to 64 calls copy without the pipe lock that didn't have to.
+ */
+#define PIPE_MISS_SHIFT	6
+
+/* Should a call try to copy to or from @iter with the pipe locked? */
+static __always_inline bool pipe_try_locked(struct pipe_miss *miss,
+					    const struct iov_iter *iter)
+{
+	/* Kernel memory needs no page fault. */
+	if (likely(!miss->skip) || !user_backed_iter(iter))
+		return true;
+	miss->skip--;
+	return false;
+}
+
+/* A copy with the pipe locked came up short. */
+static noinline void pipe_copy_missed(struct pipe_miss *miss)
+{
+	if (miss->streak < PIPE_MISS_SKIP + PIPE_MISS_SHIFT)
+		miss->streak++;
+	if (miss->streak >= PIPE_MISS_SKIP)
+		miss->skip = 1 << (miss->streak - PIPE_MISS_SKIP);
+}
+
+/* A copy to or from @iter with the pipe locked went through. */
+static __always_inline void pipe_copy_hit(struct pipe_miss *miss,
+					  const struct iov_iter *iter)
+{
+	/* One to or from kernel memory says nothing about the next call. */
+	if (unlikely(miss->streak) && user_backed_iter(iter))
+		miss->streak = 0;
+}
+
 struct pipe_read_state {
 	struct pipe_inode_info *pipe;
 	struct iov_iter *to;
@@ -959,6 +1021,8 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 		.to		= to,
 		.total_len	= iov_iter_count(to),
 	};
+	/* Its last copy with the pipe locked went through. */
+	bool hit = false;
 
 	/* Null read succeeds. */
 	if (unlikely(rd.total_len == 0))
@@ -1002,11 +1066,18 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 			 * No page faults and no waiting for the buffer to be
 			 * confirmed with the pipe locked, and no more than
 			 * PIPE_HOLD_BYTES. Memory that needed a page fault
-			 * once likely needs more: don't even try.
+			 * once likely needs more: don't even try. Nor if the
+			 * reads before this one kept coming up short.
 			 */
 			if (likely(!rd.unlocked && rd.ret < PIPE_HOLD_BYTES &&
-				   !pipe_buf_try_confirm(pipe, buf)))
+				   pipe_try_locked(&pipe->read_miss, to) &&
+				   !pipe_buf_try_confirm(pipe, buf))) {
 				written = pipe_buf_copy_nofault(buf, chars, to);
+				/* One that comes up short is the last one. */
+				hit = written == chars;
+				if (unlikely(!hit))
+					pipe_copy_missed(&pipe->read_miss);
+			}
 			if (unlikely(written < chars)) {
 				/* This buffer and more without the pipe lock. */
 				iov_iter_revert(to, written);
@@ -1062,6 +1133,8 @@ anon_pipe_read(struct kiocb *iocb, struct iov_iter *to)
 		rd.wake_next_reader = true;
 		__pipe_lock(pipe);
 	}
+	if (hit)
+		pipe_copy_hit(&pipe->read_miss, to);
 	if (!pipe_has_data(pipe))
 		rd.wake_next_reader = false;
 	/* Consumed buffers may have refilled the pool; trim it and unlock. */
@@ -1233,7 +1306,7 @@ static __always_inline bool anon_pipe_write_locked(struct pipe_write_state *wr,
 						    mbuf->offset + mbuf->len,
 						    merge, from);
 		if (unlikely(bytes < merge))
-			goto undo;
+			goto missed;
 	}
 	while (iov_iter_count(from) &&
 	       !pipe_full(head, pipe->tail, pipe->max_usage)) {
@@ -1257,7 +1330,7 @@ static __always_inline bool anon_pipe_write_locked(struct pipe_write_state *wr,
 		bytes += copied;
 		if (unlikely(copied < PAGE_SIZE && iov_iter_count(from))) {
 			anon_pipe_put_page(pipe, page);
-			goto undo;
+			goto missed;
 		}
 		anon_pipe_buf_init(pipe_buf(pipe, head++), wr->filp, page, copied);
 	}
@@ -1267,8 +1340,12 @@ static __always_inline bool anon_pipe_write_locked(struct pipe_write_state *wr,
 	if (head != pipe->head)
 		pipe->head = head;
 	wr->ret += bytes;
+	if (bytes)
+		pipe_copy_hit(&pipe->write_miss, from);
 	return true;
 
+missed:
+	pipe_copy_missed(&pipe->write_miss);
 undo:
 	/* Nobody has seen it: the pages go back to the pool or are freed. */
 	while (head != pipe->head)
@@ -1406,6 +1483,16 @@ static bool anon_pipe_write_commit(struct pipe_write_state *wr,
 	return true;
 }
 
+/* pipe_try_locked() for a write. A full pipe only takes the merge bytes. */
+static __always_inline bool pipe_write_try_locked(struct pipe_write_state *wr)
+{
+	struct pipe_inode_info *pipe = wr->pipe;
+
+	if (likely(!pipe->write_miss.skip) || pipe_is_full(pipe))
+		return true;
+	return pipe_try_locked(&pipe->write_miss, wr->from);
+}
+
 /*
  * The write goes on without the pipe lock: reserve the slots that the rest
  * needs, copy into pages of its own and add them in one go, the first @merge
@@ -1506,7 +1593,8 @@ anon_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	for (;;) {
 		int error = 0;
 
-		if (unlikely(!anon_pipe_write_locked(&wr, mbuf, merge)))
+		if (unlikely(!pipe_write_try_locked(&wr) ||
+			     !anon_pipe_write_locked(&wr, mbuf, merge)))
 			error = anon_pipe_write_unlocked(&wr, merge);
 		mbuf = NULL;
 		merge = 0;
@@ -2667,10 +2755,12 @@ static void __init pipe_struct_check(void)
 	CACHELINE_ASSERT_GROUP_MEMBER(struct pipe_inode_info, pipe_rw, space_waiters);
 	CACHELINE_ASSERT_GROUP_MEMBER(struct pipe_inode_info, pipe_rw, flags);
 	CACHELINE_ASSERT_GROUP_MEMBER(struct pipe_inode_info, pipe_rw, wake_pending);
+	CACHELINE_ASSERT_GROUP_MEMBER(struct pipe_inode_info, pipe_rw, read_miss);
+	CACHELINE_ASSERT_GROUP_MEMBER(struct pipe_inode_info, pipe_rw, write_miss);
 #ifdef CONFIG_WATCH_QUEUE
 	CACHELINE_ASSERT_GROUP_MEMBER(struct pipe_inode_info, pipe_rw, note_loss);
 #endif
-	CACHELINE_ASSERT_GROUP_SIZE(struct pipe_inode_info, pipe_rw, 50);
+	CACHELINE_ASSERT_GROUP_SIZE(struct pipe_inode_info, pipe_rw, 54);
 
 	/* Read by every read and write, changed by fcntl() and ioctl() only. */
 	CACHELINE_ASSERT_GROUP_MEMBER(struct pipe_inode_info, pipe_read_mostly, fasync_readers);
