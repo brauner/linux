@@ -1453,3 +1453,11 @@ d_for_each_positive_child() places one when it drops ->d_lock of the parent
 to reschedule. Cursors are negative and unhashed. Anyone iterating through
 the list of children must skip them and must not grab a reference to them.
 Use d_for_each_positive_child() if you can.
+
+---
+
+**mandatory**
+
+->d_time is gone.  A filesystem that kept something for ->d_revalidate() in
+it, a timestamp or a verifier, keeps it in ->d_fsdata or in what ->d_fsdata
+points to.
