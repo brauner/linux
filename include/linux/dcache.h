@@ -321,6 +321,21 @@ static inline unsigned long d_count(const struct dentry *dentry)
 	return count > 0 ? count : 0;
 }
 
+/**
+ * d_dead - has a dentry been killed
+ * @dentry: dentry to look at
+ *
+ * A dead dentry is on its way to being freed and nobody can get a
+ * reference to it anymore.  A dentry can't die while its ->d_lock is
+ * held, so this is only stable with it.
+ *
+ * Return: true if @dentry is dead.
+ */
+static inline bool d_dead(const struct dentry *dentry)
+{
+	return lockref_is_dead(&dentry->d_lockref);
+}
+
 ino_t d_parent_ino(struct dentry *dentry);
 
 /*
