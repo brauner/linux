@@ -1453,3 +1453,24 @@ d_for_each_positive_child() places one when it drops ->d_lock of the parent
 to reschedule. Cursors are negative and unhashed. Anyone iterating through
 the list of children must skip them and must not grab a reference to them.
 Use d_for_each_positive_child() if you can.
+
+---
+
+**mandatory**
+
+->d_lockref is gone.  A dentry has a spinlock, ->d_lock as before, and an
+atomic reference count that nobody touches directly.  Use d_count() to read
+it, dget_not_dead() where lockref_get_not_dead() was used on ->d_lockref and
+d_dead() where lockref_is_dead() was.
+
+->d_lock doesn't keep the reference count still anymore.  References are
+taken and dropped without it, also while somebody else holds it.  A dentry
+still can't die while ->d_lock is held, so dget_dlock() is as valid as it
+was.  But a check like "d_count(dentry) == 1" with ->d_lock held only says
+what the count was at that moment.  If you then do something that relies on
+nobody else having gotten a reference in the meantime, such as unhashing
+the dentry so that a lookup can't find it, call d_count_freeze() to read
+the count and d_count_unfreeze() before you drop ->d_lock.  afs_unlink() is
+an example.
+
+d_count() returns an unsigned long.

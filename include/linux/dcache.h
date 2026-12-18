@@ -12,7 +12,6 @@
 #include <linux/seqlock.h>
 #include <linux/cache.h>
 #include <linux/rcupdate.h>
-#include <linux/lockref.h>
 #include <linux/stringhash.h>
 #include <linux/wait.h>
 
@@ -71,10 +70,10 @@ extern const struct qstr dotdot_name;
  * large memory footprint increase).
  */
 #ifdef CONFIG_64BIT
-# define DNAME_INLINE_WORDS 6 /* 192 bytes */
+# define DNAME_INLINE_WORDS 5 /* 192 bytes */
 #else
 # ifdef CONFIG_SMP
-#  define DNAME_INLINE_WORDS 10 /* 128 bytes */
+#  define DNAME_INLINE_WORDS 11 /* 128 bytes */
 # else
 #  define DNAME_INLINE_WORDS 12 /* 128 bytes */
 # endif
@@ -87,7 +86,6 @@ union shortname_store {
 	unsigned long words[DNAME_INLINE_WORDS];
 };
 
-#define d_lock	d_lockref.lock
 #define d_iname d_shortname.string
 struct completion_list;
 
@@ -104,26 +102,19 @@ struct dentry {
 	struct inode *d_inode;		/* Where the name belongs to - NULL is
 					 * negative */
 	union shortname_store d_shortname;
-	/* --- cacheline 1 boundary (64 bytes) was 40 bytes ago --- */
+	/* --- cacheline 1 boundary (64 bytes) was 32 bytes ago --- */
 
 	/* Ref lookup also touches following */
 	const struct dentry_operations *d_op;
 	struct super_block *d_sb;	/* The root of the dentry tree */
 	void *d_fsdata;			/* fs-specific data */
-	/* --- cacheline 2 boundary (128 bytes) --- */
-	struct lockref d_lockref;	/* per-dentry lock and refcount
-					 * keep separate from RCU lookup area if
-					 * possible!
-					 */
-
-	/* lockdep tracking of DCACHE_PAR_LOOKUP locks */
-	struct lockdep_map		dep_map;
-	struct list_head d_lru;		/* LRU list */
-	struct hlist_node d_sib;	/* child of parent list */
-	struct hlist_head d_children;	/* our children */
 	/*
 	 * the following members can share memory - their uses are
 	 * mutually exclusive.
+	 *
+	 * They are written when a dentry gets or loses its inode, when
+	 * another name of that inode does and when the dentry is freed.
+	 * That's rare enough to share a line with what lookups read.
 	 */
 	union {
 		/* positives: inode alias list */
@@ -140,6 +131,19 @@ struct dentry {
 		 */
 		struct completion_list *waiters;
 	};
+	/* --- cacheline 2 boundary (128 bytes) was 8 bytes ago --- */
+	atomic_long_t __d_count;	/* reference count, see below
+					 * keep separate from RCU lookup area!
+					 */
+	spinlock_t d_lock;		/* per-dentry lock
+					 * keep separate from RCU lookup area!
+					 */
+
+	/* lockdep tracking of DCACHE_PAR_LOOKUP locks */
+	struct lockdep_map		dep_map;
+	struct list_head d_lru;		/* LRU list */
+	struct hlist_node d_sib;	/* child of parent list */
+	struct hlist_head d_children;	/* our children */
 };
 
 /*
@@ -308,17 +312,69 @@ extern struct dentry *d_ancestor(struct dentry *, struct dentry *);
 
 extern struct dentry *d_lookup(const struct dentry *, const struct qstr *);
 
+/*
+ * The reference count of a dentry is ->__d_count.  Nobody but the helpers
+ * below and fs/dcache.c touches it.
+ *
+ *   0 ...                 the number of references.  A dentry without
+ *                         references is idle: it sits on the LRU or
+ *                         somebody is about to put it there or to kill it.
+ *   D_COUNT_FROZEN | n    n references and the count is frozen, see
+ *                         d_count_freeze().
+ *   D_COUNT_DEAD          dead.  The dentry is on its way to being freed
+ *                         and nobody gets a reference to it anymore.
+ *
+ * Everything that isn't a plain number of references is negative, so the
+ * fastpaths only look at the sign.  The frozen counts are the negative
+ * numbers below LONG_MIN / 2, the dead ones are those from LONG_MIN / 2
+ * to LONG_MIN / 4 with D_COUNT_DEAD in the middle of them, and what is
+ * left up to -1 is only seen when a reference is dropped that nobody held.
+ *
+ * A reference is taken and dropped without ->d_lock, also while somebody
+ * else holds it.  What ->d_lock still does for the count:
+ *
+ * - A dentry only dies with ->d_lock held, so whoever holds it and finds
+ *   that the dentry isn't dead can take a reference with dget_dlock().
+ * - A count is only frozen and unfrozen with ->d_lock held, and it is
+ *   never left frozen when ->d_lock is dropped.
+ *
+ * On 64-bit the count can't overflow: there isn't enough memory for the
+ * references.  On 32-bit it has 30 bits and a reference needs more memory
+ * than 2^30 of them could get there.
+ */
+#define D_COUNT_FROZEN	LONG_MIN
+#define D_COUNT_DEAD	(LONG_MIN / 2 - LONG_MIN / 8)
+
+static inline bool __d_count_frozen(long count)
+{
+	return count < LONG_MIN / 2;
+}
+
+static inline bool __d_count_dead(long count)
+{
+	return count >= LONG_MIN / 2 && count < LONG_MIN / 4;
+}
+
 /**
  * d_count - number of references to a dentry
  * @dentry: dentry to look at
+ *
+ * The count changes without ->d_lock, so all a caller can rely on is that
+ * it doesn't drop below the references it holds itself.  See
+ * d_count_freeze() for more.
  *
  * Return: the number of references to @dentry, zero if it is dead.
  */
 static inline unsigned long d_count(const struct dentry *dentry)
 {
-	int count = dentry->d_lockref.count;
+	long count = atomic_long_read(&dentry->__d_count);
 
-	return count > 0 ? count : 0;
+	if (likely(count >= 0))
+		return count;
+	/* Frozen: the references are what is left without the sign. */
+	if (__d_count_frozen(count))
+		return count & LONG_MAX;
+	return 0;
 }
 
 /**
@@ -333,7 +389,7 @@ static inline unsigned long d_count(const struct dentry *dentry)
  */
 static inline bool d_dead(const struct dentry *dentry)
 {
-	return lockref_is_dead(&dentry->d_lockref);
+	return __d_count_dead(atomic_long_read(&dentry->__d_count));
 }
 
 /**
@@ -344,6 +400,9 @@ static inline bool d_dead(const struct dentry *dentry)
  * the dentry in a way that is only fine as long as what they saw stays
  * true.  d_delete() turns a dentry negative if its caller holds the only
  * reference to it, for example.
+ *
+ * ->d_lock alone doesn't do that: references are taken and dropped
+ * without it.
  *
  * Call this with ->d_lock held.  Until d_count_unfreeze() nobody gets a
  * reference to @dentry without ->d_lock, i.e., nobody gets one before the
@@ -359,9 +418,8 @@ static inline bool d_dead(const struct dentry *dentry)
  */
 static inline unsigned long d_count_freeze(struct dentry *dentry)
 {
-	/* ->d_lock is all it takes for a lockref. */
 	lockdep_assert_held(&dentry->d_lock);
-	return d_count(dentry);
+	return atomic_long_fetch_or(D_COUNT_FROZEN, &dentry->__d_count);
 }
 
 /**
@@ -371,6 +429,11 @@ static inline unsigned long d_count_freeze(struct dentry *dentry)
 static inline void d_count_unfreeze(struct dentry *dentry)
 {
 	lockdep_assert_held(&dentry->d_lock);
+	/*
+	 * This has to be ordered like an unlock: whoever sees the count
+	 * unfrozen has to see what was done to the dentry while it was.
+	 */
+	atomic_long_fetch_andnot(D_COUNT_FROZEN, &dentry->__d_count);
 }
 
 ino_t d_parent_ino(struct dentry *dentry);
@@ -398,10 +461,13 @@ extern char *dentry_path(const struct dentry *, char *, int);
  * caller's resonsibility.  There are many conditions sufficient to guarantee
  * that; e.g. anything with non-negative refcount is alive, so's anything
  * hashed, anything positive, anyone's parent, etc.
+ *
+ * The dentry may have no references at all.  That is what ->d_lock is
+ * needed for: without it such a dentry could die under the caller.
  */
 static inline struct dentry *dget_dlock(struct dentry *dentry)
 {
-	dentry->d_lockref.count++;
+	atomic_long_inc(&dentry->__d_count);
 	return dentry;
 }
 
@@ -417,19 +483,15 @@ static inline struct dentry *dget_dlock(struct dentry *dentry)
  * with memory pressure.  In other words, that primitive is
  * used to clone an existing reference; using it on something with
  * zero refcount is a bug.
- *
- * NOTE: it will spin if @dentry->d_lock is held.  From the deadlock
- * avoidance point of view it is equivalent to spin_lock()/increment
- * refcount/spin_unlock(), so calling it under @dentry->d_lock is
- * always a bug; so's calling it under ->d_lock on any of its descendents.
- *
  */
 static inline struct dentry *dget(struct dentry *dentry)
 {
 	if (dentry)
-		lockref_get(&dentry->d_lockref);
+		atomic_long_inc(&dentry->__d_count);
 	return dentry;
 }
+
+bool dget_not_dead_slow(struct dentry *dentry);
 
 /**
  * dget_not_dead - get a reference to a dentry unless it is dead
@@ -440,28 +502,40 @@ static inline struct dentry *dget(struct dentry *dentry)
  * under rcu_read_lock().  Such a dentry may have no references at all and
  * it may be on its way out.
  *
+ * This takes ->d_lock if the count of @dentry is frozen, so it must not
+ * be called with ->d_lock of @dentry held.  Use dget_dlock() there.
+ *
  * Return: true if a reference was taken, false if @dentry is dead.
  */
 static inline bool dget_not_dead(struct dentry *dentry)
 {
-	return lockref_get_not_dead(&dentry->d_lockref);
+	long count = atomic_long_read(&dentry->__d_count);
+
+	do {
+		/* Dead or frozen. */
+		if (unlikely(count < 0))
+			return dget_not_dead_slow(dentry);
+	} while (!atomic_long_try_cmpxchg(&dentry->__d_count, &count, count + 1));
+	return true;
 }
 
 /* dentry->d_inode->i_lock must be held by caller */
 static inline bool dget_alias_ilocked(struct dentry *dentry)
 {
+	long count;
+
 	// ->i_lock keeps an alias from being killed but it may be unused
 	if (likely(!(READ_ONCE(dentry->d_flags) & DCACHE_NORCU)))
 		return dget_not_dead(dentry);
-	// NORCU dentries with zero refcount MUST NOT be grabbed
-	spin_lock(&dentry->d_lock);
-	if (d_count(dentry)) {
-		dget_dlock(dentry);
-		spin_unlock(&dentry->d_lock);
-		return true;
-	}
-	spin_unlock(&dentry->d_lock);
-	return false;
+	// NORCU dentries with zero refcount MUST NOT be grabbed, not even
+	// with ->d_lock held: whoever dropped the last reference is about
+	// to take ->d_lock and the dentry mustn't be freed under them.
+	count = atomic_long_read(&dentry->__d_count);
+	do {
+		if (count <= 0)
+			return false;
+	} while (!atomic_long_try_cmpxchg(&dentry->__d_count, &count, count + 1));
+	return true;
 }
 
 extern struct dentry *dget_parent(struct dentry *dentry);
