@@ -336,6 +336,43 @@ static inline bool d_dead(const struct dentry *dentry)
 	return lockref_is_dead(&dentry->d_lockref);
 }
 
+/**
+ * d_count_freeze - keep the reference count of a dentry from growing
+ * @dentry: dentry to freeze the reference count of
+ *
+ * Some places look at the reference count of a dentry and then change
+ * the dentry in a way that is only fine as long as what they saw stays
+ * true.  d_delete() turns a dentry negative if its caller holds the only
+ * reference to it, for example.
+ *
+ * Call this with ->d_lock held.  Until d_count_unfreeze() nobody gets a
+ * reference to @dentry without ->d_lock, i.e., nobody gets one before the
+ * caller is done, and whoever drops one has to take ->d_lock before it
+ * looks at @dentry again.  The count must be unfrozen before ->d_lock is
+ * dropped.
+ *
+ * A dentry that is dead can't be frozen and neither can a dentry that is
+ * freed without an RCU delay.
+ *
+ * Return: the number of references to @dentry.  It doesn't grow until
+ *         d_count_unfreeze().
+ */
+static inline unsigned long d_count_freeze(struct dentry *dentry)
+{
+	/* ->d_lock is all it takes for a lockref. */
+	lockdep_assert_held(&dentry->d_lock);
+	return d_count(dentry);
+}
+
+/**
+ * d_count_unfreeze - let the reference count of a dentry grow again
+ * @dentry: dentry whose reference count was frozen with d_count_freeze()
+ */
+static inline void d_count_unfreeze(struct dentry *dentry)
+{
+	lockdep_assert_held(&dentry->d_lock);
+}
+
 ino_t d_parent_ino(struct dentry *dentry);
 
 /*
