@@ -336,6 +336,65 @@ static inline bool d_dead(const struct dentry *dentry)
 	return lockref_is_dead(&dentry->d_lockref);
 }
 
+/**
+ * d_count_freeze - freeze the reference count of a dentry
+ * @dentry: dentry to freeze the reference count of
+ *
+ * Some callers look at the reference count of a dentry and then change the
+ * dentry in a way that is only safe if the count doesn't grow in the
+ * meantime. For example, d_delete() turns a dentry negative if its caller
+ * holds the only reference to it.
+ *
+ * The caller must hold ->d_lock. Until d_count_unfreeze() is called no one
+ * can get a new reference to @dentry without ->d_lock and a task that drops
+ * a reference has to take ->d_lock before it looks at @dentry again. A task
+ * that already holds a reference can still clone it with dget(). The count
+ * must be unfrozen before ->d_lock is dropped.
+ *
+ * Don't call this for a dentry that may be dead or for a dentry that is
+ * freed without an RCU delay.
+ *
+ * Callers that only want to know whether they hold the only reference
+ * should use d_count_freeze_if_one().
+ *
+ * Return: the number of references to @dentry.
+ */
+static inline unsigned long d_count_freeze(struct dentry *dentry)
+{
+	/* ->d_lock is all we need with a lockref. */
+	lockdep_assert_held(&dentry->d_lock);
+	return d_count(dentry);
+}
+
+/**
+ * d_count_unfreeze - unfreeze the reference count of a dentry
+ * @dentry: dentry whose reference count was frozen with d_count_freeze()
+ */
+static inline void d_count_unfreeze(struct dentry *dentry)
+{
+	lockdep_assert_held(&dentry->d_lock);
+}
+
+/**
+ * d_count_freeze_if_one - freeze the reference count of a dentry if it is one
+ * @dentry: dentry to freeze the reference count of
+ *
+ * Freeze the reference count of @dentry if it is one, i.e., if the caller
+ * holds the only reference to it. The caller must hold ->d_lock. If this
+ * returns true no one can get a new reference to @dentry without ->d_lock
+ * until d_count_unfreeze() is called, see d_count_freeze(). If it returns
+ * false someone else holds a reference as well and the count isn't frozen.
+ *
+ * Return: true if the count is frozen, false if not.
+ */
+static inline __must_check bool d_count_freeze_if_one(struct dentry *dentry)
+{
+	if (d_count_freeze(dentry) == 1)
+		return true;
+	d_count_unfreeze(dentry);
+	return false;
+}
+
 ino_t d_parent_ino(struct dentry *dentry);
 
 /*
