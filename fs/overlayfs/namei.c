@@ -220,8 +220,10 @@ static struct dentry *ovl_lookup_positive_unlocked(struct ovl_lookup_data *d,
 		if (drop_negative && d_count(ret) == 1) {
 			spin_lock(&ret->d_lock);
 			/* Recheck condition under lock */
-			if (d_is_negative(ret) && d_count(ret) == 1)
+			if (d_is_negative(ret) && d_count_freeze_if_one(ret)) {
 				__d_drop(ret);
+				d_count_unfreeze(ret);
+			}
 			spin_unlock(&ret->d_lock);
 		}
 		dput(ret);
